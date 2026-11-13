@@ -18,7 +18,9 @@
   "license": "MIT",
   "packageManager": "pnpm@8.15.0",
   "dependencies": {
-    "commander": "^15.1.0"
+    "commander": "^15.1.0",
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",
