@@ -1,0 +1,29 @@
+{
+  "name": "tdai-connect",
+  "version": "0.0.1",
+  "description": "记忆系统 × AI harness 一键接入 CLI(connect=声明式描述文件引擎;adapt=Proxy 侧适配脚手架)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "bin": {
+    "tdai-connect": "./dist/cli.js"
+  },
+  "scripts": {
+    "cli": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc"
+  },
+  "license": "MIT",
+  "packageManager": "pnpm@8.15.0",
+  "dependencies": {
+    "commander": "^15.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}
