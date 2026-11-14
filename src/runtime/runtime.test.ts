@@ -256,8 +256,8 @@ describe("T05b gemini-cli 外挂描述文件示例(examples/gemini-cli.yaml)", (
   function exampleForPlatform(): string {
     const yaml = readFileSync(examplePath, "utf-8");
     if (process.platform === "win32") return yaml;
-    // 先全量反斜杠归一为正斜杠(仅路径字段含反斜杠),再替换 Windows 用户前缀
-    return yaml.replaceAll("\\", "/").replace("C:/Users/<you>", "/home/<you>");
+    // 全量归一+前缀全替换(两处路径字段:detect.configFile 与 mcpServers.file,replace 单次不够)
+    return yaml.replaceAll("\\", "/").replaceAll("C:/Users/<you>", "/home/<you>");
   }
 
   it("GWT: 示例真实存在且(按平台改写后)loadDescriptor+validateDescriptor 零错误", () => {
