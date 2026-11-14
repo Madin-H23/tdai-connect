@@ -1,16 +1,202 @@
 import { Command } from "commander";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  draftFromAnswers,
+  draftPaths,
+  detectCustomProvider,
+  takeoverNotice,
+  missingNewAnswers,
+  yesGuard,
+  PI_NOTE,
+  validateDraft,
+} from "./runtime/runtime.js";
+import { loadDescriptor, validateDescriptor } from "./engine/descriptor.js";
+import { runEngine } from "./engine/engine.js";
 
 /**
- * T01 CLI 骨架:六命令占位(connect/adapt/status/doctor/rollback/list)。
- * 出口约定:帮助/版本 = 0;占位命令与任何错误 = 1;错误一律中文报错、统一走 run() 出口。
+ * T01 CLI 骨架 + T05b connect 运行时接线(issue #23)。
+ * 出口约定:帮助/版本/plan 预览/list/--detect = 0;错误 = 1;错误一律中文、统一走 run() 出口。
  * 审查修复:子命令逐一挂 exitOverride(否则 connect --bogus 等会绕过 run() 直接 process.exit);
  * configureOutput 静默 commander 英文横幅,错误按 err.code 出纯中文文案,不复读英文消息。
+ *
+ * connect 行为(T05b):
+ * - connect <描述文件路径> → 默认 plan 只读预览(通道降级/接管代价明示);--apply 才真写
+ * - connect --new → 生成描述文件草稿+自包含测试骨架(非交互=flags 全给;交互=逐题问)
+ * - connect --detect → 检测模式:list 清单+pi 注明+外挂用法
+ * - connect --yes → 仅限 header 预选(T08),M1 恒报错
+ * - connect <id>(非路径非 --new)→ 未内置(M2 逐家落地)中文报错
+ * list 行为(T05b):输出内置清单状态+pi 不进一期注明+外挂用法。
  */
 export const COMMANDS = ["connect", "adapt", "status", "doctor", "rollback", "list"] as const;
 
 const placeholderError = (name: string): Error =>
-  new Error(`[占位] ${name} 命令将在后续票实现(T01 仅交付 CLI 骨架,见 issue #1)`);
+  new Error(`[占位] ${name} 命令将在后续票实现(见对应 issue)`);
+
+const NEED_HARNESS =
+  "connect 需要指定 harness(内置 id 或描述文件路径),或使用 --new 生成草稿";
+
+/** 问答收集(--new 交互模式;非 TTY 环境由 missingNewAnswers 拦截引导用 flags)。 */
+async function askMissing(missing: string[]): Promise<Record<string, string>> {
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answers: Record<string, string> = {};
+  try {
+    for (const q of missing) answers[q] = (await rl.question(`${q}: `)).trim();
+  } finally {
+    rl.close();
+  }
+  return answers;
+}
+
+/** 空串归一为 undefined(T05b 审查 P1-1:交互回车默认→"" 直穿 ?? 兜底)。 */
+const cleanStr = (v: string | undefined): string | undefined =>
+  v && v.trim() ? v.trim() : undefined;
+
+async function runConnect(args: {
+  harness?: string;
+  opts: Record<string, string | boolean | undefined>;
+}): Promise<void> {
+  const { harness, opts } = args;
+
+  // --yes 契约先行(M1 无 header 预选 → 恒拒绝)
+  const guard = yesGuard({ yes: opts.yes === true, hasHeaderPreset: false });
+  if (!guard.ok) throw new Error(guard.message ?? "--yes 不生效");
+
+  if (opts.new === true) {
+    // flag 互斥(T05b 审查 P2-5):--new 与 --detect/--best 同给时后者会被静默吞,明示报错
+    if (opts.detect === true || opts.best === true) {
+      throw new Error("--new 与 --detect/--best 互斥:--new 只生成草稿,检测请在草稿就位后对草稿路径使用");
+    }
+    const answers: Record<string, string> = {};
+    for (const k of ["id", "configFile", "protocol", "channel", "proxyBase", "proxyClient", "instance", "serverName"] as const) {
+      const v = cleanStr(opts[k] as string | undefined);
+      if (v) answers[k] = v;
+    }
+    const normalized: Record<string, string | undefined> = {
+      id: answers.id,
+      configFile: answers.configFile,
+      protocol: answers.protocol,
+      channelType: answers.channel,
+      proxyBase: answers.proxyBase,
+      proxyClient: answers.proxyClient,
+      instance: answers.instance,
+      serverName: answers.serverName,
+    };
+    let missing = missingNewAnswers(normalized);
+    if (missing) {
+      // 缺答案:交互补问(TTY 可用才可行,否则明示缺项退出)
+      if (!process.stdin.isTTY) {
+        throw new Error(`--new 缺少必答项:${missing};非交互环境请用 flags 提供全部答案`);
+      }
+      const keys = [
+        ["id", "harness 标识(字母/数字开头,含 . _ -)"],
+        ["configFile", "配置文件绝对路径"],
+        ["channelType", "通道类型 proxy|mcp(回车默认 proxy)"],
+        ["protocol", "协议 openai-chat|anthropic-messages|openai-responses(回车默认 openai-chat)"],
+        ["proxyBase", "记忆代理地址(如 http://127.0.0.1:8420)"],
+        ["proxyClient", "伪装 client(官方白名单之一,如 codebuddy)"],
+        ["instance", "代理实例名"],
+        ["serverName", "mcp 注册名(回车默认 tdai-memory)"],
+      ] as const;
+      // 只问缺项;回填按 key 精确对应(T05b 审查 P2-1 重构:消恒真三元与重复 filter)
+      const missingKeys = keys.filter(([k]) => !normalized[k]);
+      const prompted = await askMissing(missingKeys.map(([, q]) => q));
+      for (const [k, q] of missingKeys) normalized[k] = cleanStr(prompted[q]);
+      missing = missingNewAnswers(normalized);
+      if (missing) throw new Error(`--new 缺少必答项:${missing}`);
+    }
+    const draft = draftFromAnswers({
+      id: normalized.id as string,
+      configFile: normalized.configFile as string,
+      protocol: (normalized.protocol as "openai-chat" | undefined) ?? "openai-chat",
+      channelType: (normalized.channelType as "proxy" | "mcp" | undefined) ?? "proxy",
+      proxyBase: normalized.proxyBase,
+      proxyClient: normalized.proxyClient,
+      instance: normalized.instance,
+      serverName: normalized.serverName,
+    });
+    const bad = validateDraft(draft.descriptorYaml);
+    if (bad.length > 0) throw new Error(`--new 生成的草稿未通过 schema 校验:${bad.join(";")}`);
+    const outDir = (cleanStr(opts.out as string | undefined)) || "./tdai-connect-drafts";
+    const paths = draftPaths(resolve(outDir), normalized.id as string);
+    // 重跑防静默覆盖(T05b 审查 P2-3):已存在须明示,不无提示覆盖
+    if (existsSync(paths.yaml) || existsSync(paths.test)) {
+      throw new Error(`草稿已存在:${paths.yaml};请更换 --id 或删除旧草稿后重试(不做无提示覆盖)`);
+    }
+    mkdirSync(dirname(paths.yaml), { recursive: true });
+    writeFileSync(paths.yaml, draft.descriptorYaml, "utf-8");
+    writeFileSync(paths.test, draft.testSkeleton, "utf-8");
+    console.log(`草稿已生成(经 schema 校验零错误):`);
+    console.log(`  描述文件:${paths.yaml}`);
+    console.log(`  测试骨架:${paths.test}`);
+    console.log("  骨架运行前置:在草稿所在项目 npm i -D yaml@^2 后执行 npx vitest run descriptor.test.ts");
+    console.log("请人工核对路径与伪装 client 后,再用 connect <草稿路径> 做 plan 预览。");
+    return;
+  }
+
+  if (opts.detect === true) {
+    console.log("connect --detect(M1 内核阶段):");
+    console.log(`  内置 harness:M1 暂无(M2 connect 票 T07-T12 逐家落地)`);
+    console.log(`  ${PI_NOTE}`);
+    console.log(`  外挂:connect <描述文件路径> 可接任意 harness;--new 可生成草稿`);
+    return;
+  }
+
+  if (!harness) throw new Error(NEED_HARNESS);
+
+  const looksLikePath = /\.(yaml|yml)$/i.test(harness);
+  if (!looksLikePath) {
+    throw new Error(
+      `未内置 harness「${harness}」(M2 connect 票 T07-T12 逐家落地);可提供描述文件路径,或用 --new 生成草稿`,
+    );
+  }
+
+  const abs = resolve(harness);
+  if (!existsSync(abs)) throw new Error(`描述文件不存在:${abs}`);
+  const d = loadDescriptor(readFileSync(abs, "utf-8"));
+  const errs = validateDescriptor(d);
+  if (errs.length > 0) throw new Error(`描述文件校验失败:${errs.join(";")}`);
+
+  // --best 检测:现有配置指向非官方默认供应商时,显著提示模型接管代价(plan 文案前置)
+  if (opts.best === true && existsSync(d.detect.configFile)) {
+    try {
+      const cfg = JSON.parse(readFileSync(d.detect.configFile, "utf-8")) as Record<string, unknown>;
+      const hit = detectCustomProvider(cfg);
+      if (hit.found) console.log(takeoverNotice(hit.provider ?? ""));
+    } catch {
+      // 配置损坏不阻断 plan(检测是增强信息,非闸门);引擎侧写入前仍会预解析报错
+    }
+  }
+
+  const result = await runEngine(d, {
+    workDir: process.cwd(),
+    ledgerPath: resolve(".tdai-connect-ledger.json"),
+    mode: opts.apply === true ? "apply" : "plan",
+  });
+
+  console.log(`plan(${d.id},通道 ${result.selectedChannel.type}${result.degradedFrom ? `,由 ${result.degradedFrom} 降级` : ""}):`);
+  if (result.degradeNotice) console.log(`  ⚠ ${result.degradeNotice}`);
+  if (result.configFileFound === false) {
+    console.log(`  ⚠ 检测:配置文件不存在(${d.detect.configFile})——首次接入将新建`);
+  }
+  for (const c of result.changes) {
+    console.log(`  变更:${c.file}${c.anchor ? `(锚点 ${c.anchor})` : ""}`);
+    console.log(`  写入键:${JSON.stringify(c.patch)}`);
+  }
+  if (result.changes.length === 0 && result.scanReused) {
+    console.log("  已配置过(幂等):无新变更,不重复写入。");
+  }
+  if (result.selectedChannel.type === "guide") {
+    console.log("  guide 通道:仅输出接入指引,不做声明式写入。");
+  }
+  if (opts.apply === true) {
+    console.log(`apply 完成,事务 id:${result.txId ?? "(无变更,未记新事务)"};回滚:rollback <txId>`);
+  } else {
+    console.log("plan 只读预览,未写盘;确认后加 --apply 执行写入。");
+  }
+}
 
 export function buildProgram(): Command {
   const program = new Command();
@@ -25,8 +211,22 @@ export function buildProgram(): Command {
     .command("connect")
     .description("一键接入指定 harness(detect→scan→plan→apply→verify,可回滚)")
     .argument("[harness]", "harness id 或描述文件路径")
-    .action(() => {
-      throw placeholderError("connect");
+    .option("--new", "问答生成新 harness 描述文件草稿+测试骨架")
+    .option("--detect", "仅检测:输出清单/pi 注明/外挂用法")
+    .option("--best", "自动选最高可用通道(检测到自定义供应商时显著提示接管代价)")
+    .option("--apply", "执行写入(默认 plan 只读预览)")
+    .option("--yes", "跳过确认(仅限 header 预选通道,T08 落地后生效)")
+    .option("--id <id>", "--new: harness 标识")
+    .option("--config-file <path>", "--new: 配置文件绝对路径")
+    .option("--protocol <p>", "--new: 协议(openai-chat|anthropic-messages|openai-responses)")
+    .option("--channel <t>", "--new: 通道类型(proxy|mcp)")
+    .option("--proxy-base <url>", "--new: 记忆代理地址")
+    .option("--proxy-client <c>", "--new: 伪装 client(官方白名单之一)")
+    .option("--instance <i>", "--new: 代理实例名")
+    .option("--server-name <n>", "--new: mcp 注册名")
+    .option("--out <dir>", "--new: 产出目录(默认 ./tdai-connect-drafts)")
+    .action(async (harness: string | undefined, opts: Record<string, string | boolean | undefined>) => {
+      await runConnect({ harness, opts });
     });
 
   program
@@ -64,7 +264,10 @@ export function buildProgram(): Command {
     .command("list")
     .description("列出受支持的 harness 与通道能力")
     .action(() => {
-      throw placeholderError("list");
+      console.log("受支持 harness(M1 内核阶段):");
+      console.log("  内置清单将在 M2 connect 票(T07-T12)逐家落地");
+      console.log(`  ${PI_NOTE}`);
+      console.log("  外挂:connect <描述文件路径> 可接任意 harness(示例见 examples/gemini-cli.yaml);--new 可生成草稿");
     });
 
   // commander 的 _exit 不向父级冒泡:子命令级错误/help/version 必须各自挂 exitOverride
