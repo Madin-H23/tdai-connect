@@ -30,7 +30,8 @@ describe("T05b --new 问答生成草稿(draftFromAnswers)", () => {
   it("GWT: 生成的描述文件草稿可被 loadDescriptor+validateDescriptor 零错误加载", () => {
     const d = draftFromAnswers({
       id: "my-harness",
-      configFile: "C:\\Users\\me\\.myagent\\config.json",
+      // 平台无关路径形态(posix 形态在 win/lin 两端 isAbsolute 均 true;CI 为 linux)
+      configFile: "/home/me/.myagent/config.json",
       protocol: "openai-chat",
       proxyBase: "http://127.0.0.1:8420",
       proxyClient: "codebuddy",
@@ -83,11 +84,11 @@ describe("T05b --new 问答生成草稿(draftFromAnswers)", () => {
   it("GWT(非默认输入): channelType=mcp 时生成 mcpServers 形状而非 proxy write", () => {
     const d = draftFromAnswers({
       id: "mcp-only",
-      configFile: "C:\\x\\mcp.json",
+      configFile: "/home/me/.x/mcp.json",
       protocol: "openai-chat",
       channelType: "mcp",
       serverName: "tdai-memory",
-      mcpFile: "C:\\x\\mcp.json",
+      mcpFile: "/home/me/.x/mcp.json",
     });
     const doc = loadDescriptor(d.descriptorYaml);
     expect(validateDescriptor(doc)).toEqual([]);
@@ -251,9 +252,15 @@ describe("T05b 审查 P0-1:草稿+骨架真实执行(验收机械判据)", () =>
 describe("T05b gemini-cli 外挂描述文件示例(examples/gemini-cli.yaml)", () => {
   const examplePath = join(repoRoot, "examples", "gemini-cli.yaml");
 
-  it("GWT: 示例真实存在且 loadDescriptor+validateDescriptor 零错误", () => {
+  /** 示例按平台改写(win 形态示例在 linux 校验须按注释替换为 posix 形态——与示例头注释语义一致)。 */
+  function exampleForPlatform(): string {
     const yaml = readFileSync(examplePath, "utf-8");
-    const doc = loadDescriptor(yaml);
+    if (process.platform === "win32") return yaml;
+    return yaml.replace(/C:\\\\Users\\\\<you>\\\\/g, "/home/<you>/");
+  }
+
+  it("GWT: 示例真实存在且(按平台改写后)loadDescriptor+validateDescriptor 零错误", () => {
+    const doc = loadDescriptor(exampleForPlatform());
     expect(doc.id).toBe("gemini-cli");
     expect(validateDescriptor(doc)).toEqual([]);
   });
