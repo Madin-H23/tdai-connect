@@ -14,6 +14,7 @@ import {
 } from "./runtime/runtime.js";
 import { loadDescriptor, validateDescriptor } from "./engine/descriptor.js";
 import { runEngine } from "./engine/engine.js";
+import { getBuiltIn, listBuiltIn } from "./descriptors/index.js";
 
 /**
  * T01 CLI 骨架 + T05b connect 运行时接线(issue #23)。
@@ -26,7 +27,7 @@ import { runEngine } from "./engine/engine.js";
  * - connect --new → 生成描述文件草稿+自包含测试骨架(非交互=flags 全给;交互=逐题问)
  * - connect --detect → 检测模式:list 清单+pi 注明+外挂用法
  * - connect --yes → 仅限 header 预选(T08),M1 恒报错
- * - connect <id>(非路径非 --new)→ 未内置(M2 逐家落地)中文报错
+ * - connect <id>(非路径非 --new)→ 查内置描述注册表(T07 起逐家落地);未内置报中文含清单+路径提示
  * list 行为(T05b):输出内置清单状态+pi 不进一期注明+外挂用法。
  */
 export const COMMANDS = ["connect", "adapt", "status", "doctor", "rollback", "list"] as const;
@@ -138,7 +139,7 @@ async function runConnect(args: {
 
   if (opts.detect === true) {
     console.log("connect --detect(M1 内核阶段):");
-    console.log(`  内置 harness:M1 暂无(M2 connect 票 T07-T12 逐家落地)`);
+    console.log(`  内置 harness:${listBuiltIn().map((d) => d.id).join(" / ")}(T07 起逐家落地,后续票追加)`);
     console.log(`  ${PI_NOTE}`);
     console.log(`  外挂:connect <描述文件路径> 可接任意 harness;--new 可生成草稿`);
     return;
@@ -147,22 +148,27 @@ async function runConnect(args: {
   if (!harness) throw new Error(NEED_HARNESS);
 
   const looksLikePath = /\.(yaml|yml)$/i.test(harness);
+  let descriptor: import("./engine/descriptor.js").HarnessDescriptor;
   if (!looksLikePath) {
-    throw new Error(
-      `未内置 harness「${harness}」(M2 connect 票 T07-T12 逐家落地);可提供描述文件路径,或用 --new 生成草稿`,
-    );
+    // 内置 id(T07 起逐家落地;未知 id 报内置清单)
+    descriptor = getBuiltIn(harness);
+  } else {
+    const abs = resolve(harness);
+    if (!existsSync(abs)) throw new Error(`描述文件不存在:${abs}`);
+    descriptor = loadDescriptor(readFileSync(abs, "utf-8"));
+    const errs = validateDescriptor(descriptor);
+    if (errs.length > 0) throw new Error(`描述文件校验失败:${errs.join(";")}`);
   }
 
-  const abs = resolve(harness);
-  if (!existsSync(abs)) throw new Error(`描述文件不存在:${abs}`);
-  const d = loadDescriptor(readFileSync(abs, "utf-8"));
-  const errs = validateDescriptor(d);
-  if (errs.length > 0) throw new Error(`描述文件校验失败:${errs.join(";")}`);
+  // 凭据提示(Q12 分档,descriptor 元数据驱动——T07 审查 P2-2:消 CLI 硬编码 if 分支)
+  if (descriptor.credentialNote) {
+    console.log(`  ℹ ${descriptor.credentialNote}`);
+  }
 
   // --best 检测:现有配置指向非官方默认供应商时,显著提示模型接管代价(plan 文案前置)
-  if (opts.best === true && existsSync(d.detect.configFile)) {
+  if (opts.best === true && existsSync(descriptor.detect.configFile)) {
     try {
-      const cfg = JSON.parse(readFileSync(d.detect.configFile, "utf-8")) as Record<string, unknown>;
+      const cfg = JSON.parse(readFileSync(descriptor.detect.configFile, "utf-8")) as Record<string, unknown>;
       const hit = detectCustomProvider(cfg);
       if (hit.found) console.log(takeoverNotice(hit.provider ?? ""));
     } catch {
@@ -170,16 +176,16 @@ async function runConnect(args: {
     }
   }
 
-  const result = await runEngine(d, {
+  const result = await runEngine(descriptor, {
     workDir: process.cwd(),
     ledgerPath: resolve(".tdai-connect-ledger.json"),
     mode: opts.apply === true ? "apply" : "plan",
   });
 
-  console.log(`plan(${d.id},通道 ${result.selectedChannel.type}${result.degradedFrom ? `,由 ${result.degradedFrom} 降级` : ""}):`);
+  console.log(`plan(${descriptor.id},通道 ${result.selectedChannel.type}${result.degradedFrom ? `,由 ${result.degradedFrom} 降级` : ""}):`);
   if (result.degradeNotice) console.log(`  ⚠ ${result.degradeNotice}`);
   if (result.configFileFound === false) {
-    console.log(`  ⚠ 检测:配置文件不存在(${d.detect.configFile})——首次接入将新建`);
+    console.log(`  ⚠ 检测:配置文件不存在(${descriptor.detect.configFile})——首次接入将新建`);
   }
   for (const c of result.changes) {
     console.log(`  变更:${c.file}${c.anchor ? `(锚点 ${c.anchor})` : ""}`);
@@ -265,7 +271,7 @@ export function buildProgram(): Command {
     .description("列出受支持的 harness 与通道能力")
     .action(() => {
       console.log("受支持 harness(M1 内核阶段):");
-      console.log("  内置清单将在 M2 connect 票(T07-T12)逐家落地");
+      console.log(`  内置清单:${listBuiltIn().map((d) => d.id).join(" / ")}(后续票追加)`);
       console.log(`  ${PI_NOTE}`);
       console.log("  外挂:connect <描述文件路径> 可接任意 harness(示例见 examples/gemini-cli.yaml);--new 可生成草稿");
     });
