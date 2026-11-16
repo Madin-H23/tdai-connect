@@ -133,6 +133,24 @@ describe("T05b connect 运行时交互(CLI 层)", () => {
     expect(consoleErr.join("")).toContain("header 预选");
   });
 
+  it("审查 P2-7 接线: Given header 预选双家 --yes When 运行 Then 放行(plan 正常输出)", async () => {
+    const out = captureStdout();
+    const code = await run(["connect", "hermes", "--yes"]);
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("plan(hermes");
+  });
+
+  it("审查 P3-5: connect hermes plan 输出含凭据文案与硬约束(⚠ x-task-id/x-conversation-id)", async () => {
+    const out = captureStdout();
+    const code = await run(["connect", "hermes"]);
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toContain("凭据提示");
+    expect(text).toContain("x-task-id");
+    expect(text).toContain("手动更换");
+    expect(text).toContain("8096"); // 官方 Proxy 端口(T08 审查 P2-6)
+  });
+
   it("GWT: Given --new 全答案 flags(非交互)When 运行 Then 退出 0 且草稿+测试骨架落盘且 yaml 可加载", async () => {
     const out = captureStdout();
     const dir = mkTmp();

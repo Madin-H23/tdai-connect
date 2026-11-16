@@ -61,10 +61,6 @@ async function runConnect(args: {
 }): Promise<void> {
   const { harness, opts } = args;
 
-  // --yes 契约先行(M1 无 header 预选 → 恒拒绝)
-  const guard = yesGuard({ yes: opts.yes === true, hasHeaderPreset: false });
-  if (!guard.ok) throw new Error(guard.message ?? "--yes 不生效");
-
   if (opts.new === true) {
     // flag 互斥(T05b 审查 P2-5):--new 与 --detect/--best 同给时后者会被静默吞,明示报错
     if (opts.detect === true || opts.best === true) {
@@ -149,6 +145,12 @@ async function runConnect(args: {
 
   const looksLikePath = /\.(yaml|yml)$/i.test(harness);
   let descriptor: import("./engine/descriptor.js").HarnessDescriptor;
+  // --yes 契约(T08 接线):仅 header 预选双家放行(其 --yes 语义=跳过交互确认;
+  // 当前 plan 默认只读+apply 需显式 --apply,--yes 为 no-op 预留;guardKeys 冲突闸不因 --yes 关闭)
+  const isHeaderPreset = !looksLikePath && (harness === "hermes" || harness === "openclaw");
+  const guard = yesGuard({ yes: opts.yes === true, hasHeaderPreset: isHeaderPreset });
+  if (!guard.ok) throw new Error(guard.message ?? "--yes 不生效");
+
   if (!looksLikePath) {
     // 内置 id(T07 起逐家落地;未知 id 报内置清单)
     descriptor = getBuiltIn(harness);
@@ -163,6 +165,10 @@ async function runConnect(args: {
   // 凭据提示(Q12 分档,descriptor 元数据驱动——T07 审查 P2-2:消 CLI 硬编码 if 分支)
   if (descriptor.credentialNote) {
     console.log(`  ℹ ${descriptor.credentialNote}`);
+  }
+  // 硬约束文案(T08 票面:出现在 plan 确认提示)
+  for (const note of descriptor.hardNotes ?? []) {
+    console.log(`  ⚠ ${note}`);
   }
 
   // --best 检测:现有配置指向非官方默认供应商时,显著提示模型接管代价(plan 文案前置)
@@ -199,6 +205,14 @@ async function runConnect(args: {
   }
   if (opts.apply === true) {
     console.log(`apply 完成,事务 id:${result.txId ?? "(无变更,未记新事务)"};回滚:rollback <txId>`);
+    // verify 提示(T08 审查 P1-3:票面要求硬约束出现在 plan 确认与 verify 提示)
+    if (result.verify) {
+      console.log(`verify:${result.verify.ok ? "PASS" : "FAIL"}——${result.verify.detail}`);
+    }
+    for (const note of descriptor.hardNotes ?? []) {
+      console.log(`  ⚠ ${note}`);
+    }
+    console.log("  提醒:复跑 apply 时,若配置中模板管理键已被手工修改(如 x-conversation-id),将按冲突保护要求人工确认,不会静默覆盖。");
   } else {
     console.log("plan 只读预览,未写盘;确认后加 --apply 执行写入。");
   }

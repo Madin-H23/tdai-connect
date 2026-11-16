@@ -18,8 +18,10 @@ import type { HarnessDescriptor } from "../engine/descriptor.js";
 import { claudeCodeDescriptor } from "./claude-code.js";
 import { codebuddyDescriptor } from "./codebuddy.js";
 import { workbuddyDescriptor } from "./workbuddy.js";
+import { hermesDescriptor } from "./hermes.js";
+import { openclawDescriptor } from "./openclaw.js";
 
-export const BUILT_IN_IDS = ["claude-code", "codebuddy", "workbuddy"] as const;
+export const BUILT_IN_IDS = ["claude-code", "codebuddy", "workbuddy", "hermes", "openclaw"] as const;
 
 export type BuiltInId = (typeof BUILT_IN_IDS)[number];
 
@@ -27,6 +29,8 @@ const FACTORIES: Record<BuiltInId, () => HarnessDescriptor> = {
   "claude-code": claudeCodeDescriptor,
   codebuddy: codebuddyDescriptor,
   workbuddy: workbuddyDescriptor,
+  hermes: hermesDescriptor,
+  openclaw: openclawDescriptor,
 };
 
 /** 内置清单(每次调用返回新鲜对象,防调用方改动污染注册表)。 */
@@ -44,10 +48,20 @@ export function getBuiltIn(id: string): HarnessDescriptor {
   return factory();
 }
 
-/** 内置 proxy 接入 URL(官方 parseProxyUrl 内核形态 <base>/<client>/<instance>)。 */
-export function builtInProxyUrl(client: BuiltInId, instance: string, base = "http://127.0.0.1:8420"): string {
+/** 内置 proxy 接入 URL(官方 parseProxyUrl 内核形态 <base>/<client>/<instance>)。
+ * 默认 8096(T08 审查 P2-6:官方文档+INSTALL_CN 端口表+server.ts 三层一致——
+ * Proxy=8096 承接 LLM 代理;8420 是 MemoryCore 数据面)。 */
+export function builtInProxyUrl(client: BuiltInId, instance: string, base = "http://127.0.0.1:8096"): string {
   return `${base.replace(/\/+$/, "")}/${client}/${instance}`;
 }
+
+/** header 预选四键占位符(T08 两家共享,消重复字面量)。 */
+export const HEADER_PLACEHOLDERS = {
+  "x-team-id": "<从面板获取的 team_id>",
+  "x-agent-id": "<从面板获取的 agent_id>",
+  "x-task-id": "<从面板获取的 task_id>",
+  "x-conversation-id": "<自定义的会话标识>",
+} as const;
 
 export const userHome = (): string => homedir();
 export const joinHome = (...p: string[]): string => join(homedir(), ...p);

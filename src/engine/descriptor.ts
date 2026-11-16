@@ -39,6 +39,8 @@ export interface HarnessDescriptor {
   hooks?: Record<string, string>;
   /** 凭据提示(Q12 分档):内置 adapter 告知用户凭据谁填/填哪/防入库——CLI plan 输出 */
   credentialNote?: string;
+  /** 硬约束文案(如 header 预选双家的 x-task-id 必填/x-conversation-id 手动更换)——plan 确认与 verify 提示 */
+  hardNotes?: string[];
 }
 
 const CHANNEL_TYPES = new Set(["proxy", "hook+mcp", "mcp", "guide"]);
@@ -62,10 +64,10 @@ export function validateDescriptor(d: HarnessDescriptor): string[] {
       if (!CHANNEL_TYPES.has(ch.type)) {
         errors.push(`channel.type 非法: ${String(ch.type)}(允许 ${[...CHANNEL_TYPES].join("/")})`);
       }
-      // format 契约(T05 审查 P1-2):M1 显式只支持 json,其余立票
-      if (ch.write && ch.write.format !== "json") {
+      // format 契约(T05 审查 P1-2 立票,T08 兑现):json/yaml 两格式;其余仍拒绝
+      if (ch.write && ch.write.format !== "json" && ch.write.format !== "yaml") {
         errors.push(
-          `write.format 仅支持 json(M1 契约;${ch.write.format} 立票延后)`,
+          `write.format 仅支持 json/yaml(${ch.write.format} 不在支持集)`,
         );
       }
       // 路径防护(T05 审查 P1-3):写入目标须绝对路径,plan 文案将展示完整路径供人工确认
