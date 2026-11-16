@@ -20,8 +20,18 @@ import { codebuddyDescriptor } from "./codebuddy.js";
 import { workbuddyDescriptor } from "./workbuddy.js";
 import { hermesDescriptor } from "./hermes.js";
 import { openclawDescriptor } from "./openclaw.js";
+import { codexDescriptor } from "./codex.js";
+import { dshDescriptor } from "./dsh.js";
 
-export const BUILT_IN_IDS = ["claude-code", "codebuddy", "workbuddy", "hermes", "openclaw"] as const;
+export const BUILT_IN_IDS = [
+  "claude-code",
+  "codebuddy",
+  "workbuddy",
+  "hermes",
+  "openclaw",
+  "codex",
+  "dsh",
+] as const;
 
 export type BuiltInId = (typeof BUILT_IN_IDS)[number];
 
@@ -31,6 +41,8 @@ const FACTORIES: Record<BuiltInId, () => HarnessDescriptor> = {
   workbuddy: workbuddyDescriptor,
   hermes: hermesDescriptor,
   openclaw: openclawDescriptor,
+  codex: codexDescriptor,
+  dsh: dshDescriptor,
 };
 
 /** 内置清单(每次调用返回新鲜对象,防调用方改动污染注册表)。 */

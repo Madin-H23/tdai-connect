@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { parse as parseToml } from "smol-toml";
 import { mergeConfig } from "../config-writer/config-writer.js";
 import { recordChange } from "../ledger/ledger.js";
 import { probeProxy } from "../probe/probe.js";
@@ -139,10 +140,16 @@ function deepEqualTarget(
  * config.yaml 实证需要 yaml;解析失败统一中文出口+底层定位,损坏不静默覆盖)。
  * 顶层形态设防(T08 审查 P2-4):空文件=新建语义返回 {};顶层标量/数组=结构损坏抛中文。
  */
-function parseConfigFile(format: string, file: string, text: string): Record<string, unknown> {
+function parseConfigFile(
+  format: string,
+  file: string,
+  text: string,
+  opts: { allowArray?: boolean } = {},
+): Record<string, unknown> | unknown[] {
   let parsed: unknown;
   try {
     if (format === "yaml") parsed = text.trim() === "" ? {} : parseYaml(text);
+    else if (format === "toml") parsed = text.trim() === "" ? {} : parseToml(text);
     else parsed = JSON.parse(text);
   } catch (e) {
     // 非 JSON 解析类错误(权限/目录)原样抛,不误报「损坏」(T07 审查 P2-4)
@@ -152,12 +159,42 @@ function parseConfigFile(format: string, file: string, text: string): Record<str
     );
   }
   if (parsed === null || parsed === undefined) return {};
-  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (Array.isArray(parsed)) {
+    // 顶层数组仅钩子模式放行(T09 dsh cordis.patch.yml 为 patch 数组)
+    if (opts.allowArray) return parsed;
+    throw new Error(
+      `配置文件顶层是数组(format=${format}),标准锚点合并不支持:${file};如为 patch 数组形态请使用 hooks 声明(如 dsh-patch-merge)`,
+    );
+  }
+  if (typeof parsed !== "object") {
     throw new Error(
       `配置文件顶层不是映射(format=${format}),无法写入:${file};请检查文件结构后重试`,
     );
   }
   return parsed as Record<string, unknown>;
+}
+
+/**
+ * 内置钩子:dsh-patch-merge(T09)——cordis.patch.yml 顶层数组的 patch 项级合并:
+ * 按 template.id 查找既有项(命中=整项替换),未命中=追加;其他 patch 项原样保留。
+ * 注意:重序列化会抹掉注释与手工排版(hardNotes 已披露);structuredClone 防模板引用泄漏。
+ */
+function dshPatchMerge(rawText: string, template: Record<string, unknown>, file: string): string {
+  const parsed = parseConfigFile("yaml", file, rawText.trim() === "" ? "[]" : rawText, {
+    allowArray: true,
+  });
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      `钩子 dsh-patch-merge 要求顶层为 patch 数组:${file};实际为 ${Array.isArray(parsed) ? "数组" : typeof parsed}——请检查文件结构后重试`,
+    );
+  }
+  const arr = structuredClone(parsed) as Array<Record<string, unknown>>;
+  const id = String(template.id ?? "");
+  if (!id) throw new Error(`钩子 dsh-patch-merge 缺少 template.id:${file}`);
+  const idx = arr.findIndex((p) => p && p.id === id);
+  if (idx >= 0) arr[idx] = structuredClone(template);
+  else arr.push(structuredClone(template));
+  return stringifyYaml(arr);
 }
 
 export async function runEngine(
@@ -166,6 +203,15 @@ export async function runEngine(
 ): Promise<EngineResult> {
   const configFile = d.detect.configFile;
   const configFileFound = existsSync(configFile); // detect 步结果入返回(T05 审查 P2-1)
+
+  // detect.veto(T09):legacy 旧配置存在即拒绝写入并明示(如 dsh v0.1 旧 shape 已作废)
+  if (d.detect.veto && existsSync(d.detect.veto.file)) {
+    throw new Error(
+      `检测到旧配置已作废,拒绝写入:${d.detect.veto.file}——${d.detect.veto.message}`,
+    );
+  }
+
+  const hookApply = d.hooks?.apply;
 
   const { selected, degradedFrom, degradeNotice } = selectChannel(d.channels);
   const changes: PlanChange[] = [];
@@ -189,11 +235,13 @@ export async function runEngine(
     keys = flattenKeys(patch, "");
   }
 
-  // scan 幂等判定(仅单变更路径,changes 恒 ≤1——审查 P2-3 断言防线;T08 format 感知)
+  // scan 幂等判定(仅单变更路径,changes 恒 ≤1——审查 P2-3 断言防线;T08 format 感知;
+  // T09:hooks 模式跳过标准判定,幂等由钩子逻辑保证——dsh-patch-merge 替换不重复追加)
   let scanReused = false;
-  if (changes.length === 1 && existsSync(changes[0].file)) {
+  if (!hookApply && changes.length === 1 && existsSync(changes[0].file)) {
     const fmt = selected.write?.format ?? "json";
-    const cur = parseConfigFile(fmt, changes[0].file, readFileSync(changes[0].file, "utf-8"));
+    // 非 hooks 路径顶层必为映射(parseConfigFile 对数组在非 allowArray 下抛错)
+    const cur = parseConfigFile(fmt, changes[0].file, readFileSync(changes[0].file, "utf-8")) as Record<string, unknown>;
     scanReused = deepEqualTarget(cur, changes[0].anchor, changes[0].patch);
   }
 
@@ -226,14 +274,21 @@ export async function runEngine(
       mkdirSync(dirname(change.file), { recursive: true });
     }
     const fmt = selected.write?.format ?? "json";
-    const rawText = existsSync(change.file) ? readFileSync(change.file, "utf-8") : "{}";
-    parseConfigFile(fmt, change.file, rawText); // 损坏/结构闸(先于写入,中文出口)
-    const merged = mergeConfig(fmt, rawText, change.patch, {
-      anchor: change.anchor,
-      // guardKeys(T08 审查 P1-1):模板管理的叶子键受保护——用户已填真实值后
-      // 复跑 apply 直通深合并会把占位符打回去(含手工编辑的 x-conversation-id)
-      guardKeys: keys,
-    });
+    // 哨兵按格式分派(T09 审查 P0-1/P0-2:"{}" 不是合法 TOML,yaml 空串走新建语义)
+    const rawText = existsSync(change.file) ? readFileSync(change.file, "utf-8") : fmt === "json" ? "{}" : "";
+    let merged: string;
+    if (hookApply === "dsh-patch-merge") {
+      // T09 钩子:cordis.patch.yml 顶层数组按 template.id 替换/追加(其他 patch 项保留)
+      merged = dshPatchMerge(rawText, change.patch, change.file);
+    } else {
+      parseConfigFile(fmt, change.file, rawText); // 损坏/结构闸(先于写入,中文出口)
+      merged = mergeConfig(fmt, rawText, change.patch, {
+        anchor: change.anchor,
+        // guardKeys(T08 审查 P1-1):模板管理的叶子键受保护——用户已填真实值后
+        // 复跑 apply 直通深合并会把占位符打回去(含手工编辑的 x-conversation-id)
+        guardKeys: keys,
+      });
+    }
     const tx = recordChange(change.file, merged, {
       ledgerPath: opts.ledgerPath,
       tool: "T05-engine",
@@ -256,11 +311,17 @@ export async function runEngine(
         baseUrl?: string;
         baseURL?: string;
         base_url?: string;
+        config?: { baseURL?: string };
         env?: { ANTHROPIC_BASE_URL?: string };
       };
-      // 提取顺序含 snake_case(T08 审查 P2-5:hermes base_url 恒退化探根已修)
+      // 提取顺序含 snake_case(T08 审查 P2-5)+嵌套 config.baseURL(T09 审查 P1-1:dsh patch 项)
       const baseUrl = String(
-        patch.env?.ANTHROPIC_BASE_URL ?? patch.baseURL ?? patch.base_url ?? patch.baseUrl ?? "http://127.0.0.1:8420",
+        patch.env?.ANTHROPIC_BASE_URL ??
+          patch.baseURL ??
+          patch.base_url ??
+          patch.baseUrl ??
+          patch.config?.baseURL ??
+          "http://127.0.0.1:8096",
       );
       verify = await probe({ baseUrl });
     } else if (selected.mcpServers) {
