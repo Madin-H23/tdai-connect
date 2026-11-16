@@ -194,7 +194,7 @@ export function takeoverNotice(provider: string): string {
 export const PI_NOTE =
   "pi:不进一期——Proxy 白名单含 header-only 的 pi,但无接入文档、无配置模板可写(仅 header 预选),待官方补充后立票接入。";
 
-/** --yes 契约:仅限 header 预选通道(T08 落地后生效);M1 无 header 预选实现,恒拒绝。 */
+/** --yes 契约:仅限 header 预选通道(hermes/openclaw,T08 已落地;guardKeys 冲突闸不因 --yes 关闭)。 */
 export function yesGuard(o: { yes: boolean; hasHeaderPreset: boolean }): {
   ok: boolean;
   message?: string;
@@ -202,7 +202,8 @@ export function yesGuard(o: { yes: boolean; hasHeaderPreset: boolean }): {
   if (!o.yes || o.hasHeaderPreset) return { ok: true };
   return {
     ok: false,
-    message: "--yes 仅限 header 预选通道使用(header 预选能力由 T08 落地),当前版本不生效;请去掉 --yes 或改用交互确认。",
+    message:
+      "--yes 仅限 header 预选通道(hermes/openclaw)使用;其余通道当前 plan 默认只读、apply 需显式 --apply,无需 --yes。",
   };
 }
 

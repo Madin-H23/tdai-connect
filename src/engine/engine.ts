@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { parse as parseYaml } from "yaml";
 import { mergeConfig } from "../config-writer/config-writer.js";
 import { recordChange } from "../ledger/ledger.js";
 import { probeProxy } from "../probe/probe.js";
@@ -12,8 +13,9 @@ import type { ChannelSpec, HarnessDescriptor } from "./descriptor.js";
  *   外挂描述文件不可执行 → 自动降级下一通道并明示(降级不静默)
  * - **全通道不可执行(T05 审查 P1-1)**:plan 结果带 unexecutable 显式标记;
  *   apply 直接抛错——不空转假成功
- * - format 契约(P1-2):M1 仅 json(校验在 descriptor 层);引擎侧按声明格式
- *   预解析既有目标,格式不符即抛错,不做静默格式转换
+ * - format 契约(P1-2 立票,T08 兑现):json/yaml 两格式(校验在 descriptor 层);
+ *   引擎侧按声明格式解析既有目标(parseConfigFile 分派),格式不符即抛错,
+ *   不做静默格式转换;apply 直传原文给 mergeConfig(yaml 注释逐字保留)
  * - 幂等:配置已含目标值 → scanReused=true,changes=[],账本幂等重放留痕
  * - keys:本次写入叶子键(点分自根绝对路径)记入账本——T02 审查交接,供 guardKeys
  */
@@ -132,6 +134,32 @@ function deepEqualTarget(
   return patchIsSubset(patch, cur);
 }
 
+/**
+ * 按声明格式解析配置文件(T08:format=yaml 兑现——T05 曾 json-only,hermes
+ * config.yaml 实证需要 yaml;解析失败统一中文出口+底层定位,损坏不静默覆盖)。
+ * 顶层形态设防(T08 审查 P2-4):空文件=新建语义返回 {};顶层标量/数组=结构损坏抛中文。
+ */
+function parseConfigFile(format: string, file: string, text: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    if (format === "yaml") parsed = text.trim() === "" ? {} : parseYaml(text);
+    else parsed = JSON.parse(text);
+  } catch (e) {
+    // 非 JSON 解析类错误(权限/目录)原样抛,不误报「损坏」(T07 审查 P2-4)
+    if (format === "json" && !(e instanceof SyntaxError)) throw e;
+    throw new Error(
+      `配置文件解析失败(疑似损坏,format=${format}),已中止写入避免覆盖:${file};底层:${(e instanceof Error ? e.message : String(e)).slice(0, 120)};请先修复或手动处理后重试`,
+    );
+  }
+  if (parsed === null || parsed === undefined) return {};
+  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `配置文件顶层不是映射(format=${format}),无法写入:${file};请检查文件结构后重试`,
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
+
 export async function runEngine(
   d: HarnessDescriptor,
   opts: EngineOptions,
@@ -161,19 +189,11 @@ export async function runEngine(
     keys = flattenKeys(patch, "");
   }
 
-  // scan 幂等判定(仅单变更路径,changes 恒 ≤1——审查 P2-3 断言防线)
+  // scan 幂等判定(仅单变更路径,changes 恒 ≤1——审查 P2-3 断言防线;T08 format 感知)
   let scanReused = false;
   if (changes.length === 1 && existsSync(changes[0].file)) {
-    let cur: Record<string, unknown>;
-    try {
-      cur = JSON.parse(readFileSync(changes[0].file, "utf-8")) as Record<string, unknown>;
-    } catch (e) {
-      // 非 JSON 解析类错误(权限/目录)原样抛,不误报「损坏」(T07 审查 P2-4)
-      if (!(e instanceof SyntaxError)) throw e;
-      throw new Error(
-        `配置文件 JSON 解析失败(疑似损坏),无法判定幂等:${changes[0].file};底层:${e.message.slice(0, 120)}`,
-      );
-    }
+    const fmt = selected.write?.format ?? "json";
+    const cur = parseConfigFile(fmt, changes[0].file, readFileSync(changes[0].file, "utf-8"));
     scanReused = deepEqualTarget(cur, changes[0].anchor, changes[0].patch);
   }
 
@@ -201,25 +221,18 @@ export async function runEngine(
   let txId: string | null = null;
   let verify: EngineResult["verify"];
   for (const change of changes) {
-    // 预解析既有目标(P1-3 显式策略):格式不符即抛错,不做静默格式转换
+    // 预解析既有目标(P1-3 显式策略):格式不符即抛错,不做静默格式转换(T08 format 感知)
     if (!existsSync(change.file)) {
       mkdirSync(dirname(change.file), { recursive: true });
     }
-    let current: Record<string, unknown> = {};
-    if (existsSync(change.file)) {
-      try {
-        current = JSON.parse(readFileSync(change.file, "utf-8")) as Record<string, unknown>;
-      } catch (e) {
-        // 非 JSON 解析类错误(权限/目录)原样抛,不误报「损坏」(T07 审查 P2-4)
-        if (!(e instanceof SyntaxError)) throw e;
-        // 损坏不静默覆盖(T07 测试暴露的 T05 遗留:预解析失败须中文出口+底层定位)
-        throw new Error(
-          `配置文件 JSON 解析失败(疑似损坏),已中止写入避免覆盖:${change.file};底层:${(e instanceof Error ? e.message : String(e)).slice(0, 120)};请先修复或手动处理后重试`,
-        );
-      }
-    }
-    const merged = mergeConfig("json", JSON.stringify(current), change.patch, {
+    const fmt = selected.write?.format ?? "json";
+    const rawText = existsSync(change.file) ? readFileSync(change.file, "utf-8") : "{}";
+    parseConfigFile(fmt, change.file, rawText); // 损坏/结构闸(先于写入,中文出口)
+    const merged = mergeConfig(fmt, rawText, change.patch, {
       anchor: change.anchor,
+      // guardKeys(T08 审查 P1-1):模板管理的叶子键受保护——用户已填真实值后
+      // 复跑 apply 直通深合并会把占位符打回去(含手工编辑的 x-conversation-id)
+      guardKeys: keys,
     });
     const tx = recordChange(change.file, merged, {
       ledgerPath: opts.ledgerPath,
@@ -242,10 +255,12 @@ export async function runEngine(
       const patch = firstChange.patch as {
         baseUrl?: string;
         baseURL?: string;
+        base_url?: string;
         env?: { ANTHROPIC_BASE_URL?: string };
       };
+      // 提取顺序含 snake_case(T08 审查 P2-5:hermes base_url 恒退化探根已修)
       const baseUrl = String(
-        patch.env?.ANTHROPIC_BASE_URL ?? patch.baseURL ?? patch.baseUrl ?? "http://127.0.0.1:8420",
+        patch.env?.ANTHROPIC_BASE_URL ?? patch.baseURL ?? patch.base_url ?? patch.baseUrl ?? "http://127.0.0.1:8420",
       );
       verify = await probe({ baseUrl });
     } else if (selected.mcpServers) {

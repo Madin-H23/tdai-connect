@@ -19,11 +19,19 @@ import { runEngine } from "../engine/engine.js";
  */
 
 describe("T07 内置描述文件注册表(index.ts)", () => {
-  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家", () => {
-    expect([...BUILT_IN_IDS].sort()).toEqual(["claude-code", "codebuddy", "workbuddy"]);
+  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08 追加 hermes/openclaw 后为五家)", () => {
+    expect([...BUILT_IN_IDS].sort()).toEqual([
+      "claude-code",
+      "codebuddy",
+      "hermes",
+      "openclaw",
+      "workbuddy",
+    ]);
     expect(listBuiltIn().map((d) => d.id).sort()).toEqual([
       "claude-code",
       "codebuddy",
+      "hermes",
+      "openclaw",
       "workbuddy",
     ]);
   });
@@ -147,7 +155,9 @@ describe("T07 三家 fixture 矩阵(引擎 plan/apply 全行为,票面验收)", 
   });
 
   it("审查 P2-1: verify 探针收到 harness 实际接入 URL(非恒探根)", async () => {
-    const { d, ledger } = sandbox("codebuddy");
+    const { d, cfg, ledger } = sandbox("codebuddy");
+    // 清前序用例残留(guardKeys 接入后,残留的非模板值会触发冲突而非覆盖)
+    writeFileSync(cfg, JSON.stringify({}), "utf-8");
     let got = "";
     const applied = await runEngine(d, {
       workDir: tmp,
@@ -194,6 +204,224 @@ describe("T07 三家 fixture 矩阵(引擎 plan/apply 全行为,票面验收)", 
     const doc = loadDescriptor(stringify(d));
     expect(doc.channels[0]?.protocol).toBe("openai-responses");
     expect(validateDescriptor(doc)).toEqual([]);
+  });
+});
+
+describe("T08 header 预选双家(issue #8,hermes/openclaw)", () => {
+  it("仲裁写回: 两家 protocol=anthropic-messages(源码三层证据:白名单:59-60+hermes.ts:22-24 自订正+openclaw.ts:6-7)", () => {
+    expect(getBuiltIn("hermes").channels[0]?.protocol).toBe("anthropic-messages");
+    expect(getBuiltIn("openclaw").channels[0]?.protocol).toBe("anthropic-messages");
+  });
+
+  it("hermes 形态(文档实证): format=yaml+锚点 model+default_headers 四 header(patch 为锚内内容,不带壳)", () => {
+    const d = getBuiltIn("hermes");
+    expect(validateDescriptor(d)).toEqual([]);
+    const ch = d.channels[0] as {
+      write?: { file: string; format: string; anchor?: string };
+      template?: Record<string, unknown>;
+    };
+    expect(ch.write?.format).toBe("yaml");
+    expect(ch.write?.anchor).toBe("model");
+    // T07 实证同型坑:anchor 下钻后 patch 须为锚内内容(不带 model 壳)
+    const headers = ((ch.template ?? {}).default_headers ?? {}) as Record<string, string>;
+    expect((ch.template ?? {}).base_url).toBeTruthy();
+    for (const h of ["x-team-id", "x-agent-id", "x-task-id", "x-conversation-id"]) {
+      expect(headers[h], `hermes header ${h}`).toBeTruthy();
+    }
+  });
+
+  it("openclaw 形态(文档实证): JSON 深锚点 models.providers.memory-proxy+headers 四 header", () => {
+    const d = getBuiltIn("openclaw");
+    expect(validateDescriptor(d)).toEqual([]);
+    const ch = d.channels[0] as {
+      write?: { format: string; anchor?: string };
+      template?: Record<string, unknown>;
+    };
+    expect(ch.write?.format).toBe("json");
+    expect(ch.write?.anchor).toBe("models.providers.memory-proxy");
+    const tpl = (ch.template as Record<string, unknown>) ?? {};
+    expect(tpl.api).toBe("openai-completions");
+    const headers = (tpl.headers ?? {}) as Record<string, string>;
+    for (const h of ["x-team-id", "x-agent-id", "x-task-id", "x-conversation-id"]) {
+      expect(headers[h], `openclaw header ${h}`).toBeTruthy();
+    }
+  });
+
+  it("硬约束文案(票面: plan 确认与 verify 提示): x-task-id 必填+x-conversation-id 手动更换", () => {
+    for (const id of ["hermes", "openclaw"] as const) {
+      const notes = getBuiltIn(id).hardNotes ?? [];
+      expect(notes.join("|"), id).toContain("x-task-id");
+      expect(notes.join("|"), id).toContain("必填");
+      expect(notes.join("|"), id).toContain("x-conversation-id");
+      expect(notes.join("|"), id).toContain("手动");
+    }
+  });
+
+  it("凭据分档: sk-mem- user_key 明文落盘档→三件套文案(明文+不入库+不持有)", () => {
+    for (const id of ["hermes", "openclaw"] as const) {
+      const note = getBuiltIn(id).credentialNote ?? "";
+      expect(note).toContain("明文");
+      expect(note).not.toMatch(/sk-mem-[A-Za-z0-9]{8,}/); // 无真实凭据字面量
+    }
+  });
+
+  it("GWT: 两家 fixture 矩阵——hermes yaml 幂等+损坏 yaml 中文报错;openclaw JSON 深锚点幂等", async () => {
+    let tmp = mkdtempSync(join(tmpdir(), "tdai-t08-"));
+    try {
+      // hermes yaml 幂等:模板内容写入→scanReused
+      const d = getBuiltIn("hermes");
+      const cfg = join(tmp, "config.yaml");
+      const ch = d.channels[0] as {
+        write?: { file: string; format?: string; anchor?: string };
+        template?: Record<string, unknown>;
+      };
+      ch.write!.file = cfg;
+      d.detect.configFile = cfg;
+      const tpl: Record<string, unknown> = ch.template ?? {};
+      const yaml = stringify({ model: { ...tpl }, other: "keep" });
+      writeFileSync(cfg, yaml, "utf-8");
+      const r1 = await runEngine(d, { workDir: tmp, ledgerPath: join(tmp, "l.json"), mode: "plan" });
+      expect(r1.scanReused).toBe(true);
+
+      // 损坏 yaml → 中文报错不覆盖
+      writeFileSync(cfg, "model:\n  broken: [unclosed", "utf-8");
+      await expect(
+        runEngine(d, { workDir: tmp, ledgerPath: join(tmp, "l.json"), mode: "plan" }),
+      ).rejects.toThrow(/解析失败.*底层:/s);
+      expect(readFileSync(cfg, "utf-8")).toContain("broken");
+
+      // openclaw JSON 深锚点幂等(同值+其他键)
+      const d2 = getBuiltIn("openclaw");
+      const cfg2 = join(tmp, "openclaw.json");
+      const ch2 = d2.channels[0] as { write?: { file: string; format?: string; anchor?: string }; template?: Record<string, unknown> };
+      ch2.write!.file = cfg2;
+      d2.detect.configFile = cfg2;
+      const tpl2: Record<string, unknown> = ch2.template ?? {};
+      writeFileSync(
+        cfg2,
+        JSON.stringify({
+          models: { mode: "merge", providers: { "memory-proxy": { ...tpl2 } } },
+          extra: "keep",
+        }),
+        "utf-8",
+      );
+      const r2 = await runEngine(d2, { workDir: tmp, ledgerPath: join(tmp, "l2.json"), mode: "plan" });
+      expect(r2.scanReused).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("审查 P1-1: 用户已填真实值后复跑 apply → guardKeys 冲突拒绝(不静默打回占位符)", async () => {
+    const tmp2 = mkdtempSync(join(tmpdir(), "tdai-t08-guard-"));
+    try {
+      const d = getBuiltIn("hermes");
+      const cfg = join(tmp2, "config.yaml");
+      const ch = d.channels[0] as {
+        write?: { file: string; anchor?: string };
+        template?: Record<string, unknown>;
+      };
+      ch.write!.file = cfg;
+      d.detect.configFile = cfg;
+      const tpl = ch.template ?? {};
+      // 用户已按占位符填入真实值(手工编辑是官方设计的工作流)
+      const userYaml = stringify({
+        model: {
+          ...(tpl as Record<string, object>),
+          default_headers: {
+            "x-team-id": "team-real-123",
+            "x-agent-id": "agent-real-456",
+            "x-task-id": "task-real-789",
+            "x-conversation-id": "conv-20261117",
+          },
+        },
+        other: "keep",
+      });
+      writeFileSync(cfg, userYaml, "utf-8");
+      await expect(
+        runEngine(d, { workDir: tmp2, ledgerPath: join(tmp2, "l.json"), mode: "apply" }),
+      ).rejects.toThrow(/冲突|guard/);
+      // 文件未被静默覆盖
+      expect(readFileSync(cfg, "utf-8")).toContain("team-real-123");
+    } finally {
+      rmSync(tmp2, { recursive: true, force: true });
+    }
+  });
+
+  it("审查 P2-4: 非映射 yaml(空文件/顶层标量)→ 中文报错或新建语义,不英文崩溃", async () => {
+    const tmp3 = mkdtempSync(join(tmpdir(), "tdai-t08-yaml-"));
+    try {
+      const d = getBuiltIn("hermes");
+      const cfg = join(tmp3, "config.yaml");
+      const ch = d.channels[0] as { write?: { file: string; anchor?: string } };
+      ch.write!.file = cfg;
+      d.detect.configFile = cfg;
+      // 空文件 → 新建语义(plan 可走,apply 写入完整内容)
+      writeFileSync(cfg, "", "utf-8");
+      const r = await runEngine(d, { workDir: tmp3, ledgerPath: join(tmp3, "l.json"), mode: "plan" });
+      expect(r.configFileFound).toBe(true);
+      // 顶层标量 → 中文结构报错
+      writeFileSync(cfg, "just-a-scalar", "utf-8");
+      await expect(
+        runEngine(d, { workDir: tmp3, ledgerPath: join(tmp3, "l.json"), mode: "plan" }),
+      ).rejects.toThrow(/顶层不是映射/);
+    } finally {
+      rmSync(tmp3, { recursive: true, force: true });
+    }
+  });
+
+  it("审查 P2-5: hermes verify 探针收到实际接入 URL(含 base_url snake_case 提取)", async () => {
+    const tmp4 = mkdtempSync(join(tmpdir(), "tdai-t08-v-"));
+    try {
+      const d = getBuiltIn("hermes");
+      const cfg = join(tmp4, "config.yaml");
+      const ch = d.channels[0] as { write?: { file: string; anchor?: string } };
+      ch.write!.file = cfg;
+      d.detect.configFile = cfg;
+      let got = "";
+      const applied = await runEngine(d, {
+        workDir: tmp4,
+        ledgerPath: join(tmp4, "l.json"),
+        mode: "apply",
+        probe: async (o: { baseUrl: string }) => {
+          got = o.baseUrl;
+          return { ok: true, detail: "stub" };
+        },
+      });
+      expect(applied.verify?.ok).toBe(true);
+      expect(got).toContain("/hermes/");
+    } finally {
+      rmSync(tmp4, { recursive: true, force: true });
+    }
+  });
+
+  it("票面验收(沙箱 e2e 三态): 两家 apply→verify(stub)→rollback 逐字节还原", async () => {
+    const tmp5 = mkdtempSync(join(tmpdir(), "tdai-t08-e2e-"));
+    try {
+      const { rollback } = await import("../ledger/ledger.js");
+      for (const id of ["hermes", "openclaw"] as const) {
+        const d = getBuiltIn(id);
+        const cfg = join(tmp5, `${id}-cfg`);
+        const ch = d.channels[0] as { write?: { file: string; anchor?: string; format?: string } };
+        ch.write!.file = cfg;
+        d.detect.configFile = cfg;
+        writeFileSync(cfg, ch.write!.format === "yaml" ? "other: keep\n" : JSON.stringify({ other: "keep" }), "utf-8");
+        const before = readFileSync(cfg, "utf-8");
+        const applied = await runEngine(d, {
+          workDir: tmp5,
+          ledgerPath: join(tmp5, `${id}-ledger.json`),
+          mode: "apply",
+          probe: async () => ({ ok: true, detail: "stub" }),
+        });
+        expect(applied.txId, id).toBeTruthy();
+        expect(applied.verify?.ok, id).toBe(true);
+        expect(readFileSync(cfg, "utf-8"), id).not.toBe(before);
+        rollback(applied.txId as string, { ledgerPath: join(tmp5, `${id}-ledger.json`) });
+        expect(readFileSync(cfg, "utf-8"), `${id} rollback`).toBe(before);
+      }
+    } finally {
+      rmSync(tmp5, { recursive: true, force: true });
+    }
   });
 });
 
