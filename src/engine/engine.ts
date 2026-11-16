@@ -97,6 +97,12 @@ function valueEquals(a: unknown, b: unknown): boolean {
   return a === b;
 }
 
+/**
+ * 幂等判定:patch 是否已是 current 的子结构(T07 审查 P1-1 修复)。
+ * 写入路径 applyPatch 是容忍额外键的深合并,幂等判定须与合并语义对称——
+ * patch 对象值逐层下钻比较(容忍 current 有额外键),标量叶子逐点相等;
+ * 旧实现要求整棵子树键集全等,导致 claude-code(真实 env 必含其他键)永远谎报变更。
+ */
 function deepEqualTarget(
   current: Record<string, unknown>,
   anchor: string | undefined,
@@ -110,11 +116,20 @@ function deepEqualTarget(
       cur = next as Record<string, unknown>;
     }
   }
-  for (const [k, v] of Object.entries(patch)) {
-    if (!(k in cur)) return false;
-    if (!valueEquals(cur[k], v)) return false;
-  }
-  return true;
+  const patchIsSubset = (p: Record<string, unknown>, c: Record<string, unknown>): boolean => {
+    for (const [k, v] of Object.entries(p)) {
+      if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+        const cv = c[k];
+        if (typeof cv !== "object" || cv === null || Array.isArray(cv)) return false;
+        if (!patchIsSubset(v as Record<string, unknown>, cv as Record<string, unknown>)) return false;
+      } else {
+        if (!(k in c)) return false;
+        if (!valueEquals(c[k], v)) return false;
+      }
+    }
+    return true;
+  };
+  return patchIsSubset(patch, cur);
 }
 
 export async function runEngine(
@@ -149,7 +164,16 @@ export async function runEngine(
   // scan 幂等判定(仅单变更路径,changes 恒 ≤1——审查 P2-3 断言防线)
   let scanReused = false;
   if (changes.length === 1 && existsSync(changes[0].file)) {
-    const cur = JSON.parse(readFileSync(changes[0].file, "utf-8")) as Record<string, unknown>;
+    let cur: Record<string, unknown>;
+    try {
+      cur = JSON.parse(readFileSync(changes[0].file, "utf-8")) as Record<string, unknown>;
+    } catch (e) {
+      // 非 JSON 解析类错误(权限/目录)原样抛,不误报「损坏」(T07 审查 P2-4)
+      if (!(e instanceof SyntaxError)) throw e;
+      throw new Error(
+        `配置文件 JSON 解析失败(疑似损坏),无法判定幂等:${changes[0].file};底层:${e.message.slice(0, 120)}`,
+      );
+    }
     scanReused = deepEqualTarget(cur, changes[0].anchor, changes[0].patch);
   }
 
@@ -160,7 +184,8 @@ export async function runEngine(
       selectedChannel: selected,
       ...(degradedFrom ? { degradedFrom, degradeNotice } : {}),
       ...(unexecutable ? { unexecutable } : {}),
-      changes,
+      // 幂等时无实际变更(T07 测试暴露的 T05 遗留:plan 分支漏清空,apply 分支已有)
+      changes: scanReused ? [] : changes,
       scanReused,
     };
   }
@@ -180,9 +205,19 @@ export async function runEngine(
     if (!existsSync(change.file)) {
       mkdirSync(dirname(change.file), { recursive: true });
     }
-    const current = existsSync(change.file)
-      ? (JSON.parse(readFileSync(change.file, "utf-8")) as Record<string, unknown>)
-      : {};
+    let current: Record<string, unknown> = {};
+    if (existsSync(change.file)) {
+      try {
+        current = JSON.parse(readFileSync(change.file, "utf-8")) as Record<string, unknown>;
+      } catch (e) {
+        // 非 JSON 解析类错误(权限/目录)原样抛,不误报「损坏」(T07 审查 P2-4)
+        if (!(e instanceof SyntaxError)) throw e;
+        // 损坏不静默覆盖(T07 测试暴露的 T05 遗留:预解析失败须中文出口+底层定位)
+        throw new Error(
+          `配置文件 JSON 解析失败(疑似损坏),已中止写入避免覆盖:${change.file};底层:${(e instanceof Error ? e.message : String(e)).slice(0, 120)};请先修复或手动处理后重试`,
+        );
+      }
+    }
     const merged = mergeConfig("json", JSON.stringify(current), change.patch, {
       anchor: change.anchor,
     });
@@ -194,7 +229,9 @@ export async function runEngine(
     txId = tx.txId;
   }
 
-  // verify:proxy 通道探 baseUrl;mcp 通道解析注册文件断言 serverName 键存在(审查 P2-7)
+  // verify:proxy 通道探 harness 实际使用的接入 URL(T07 审查 P2-1:按各家 patch 形态
+  // 提取——claude-code=env.ANTHROPIC_BASE_URL/codebuddy·workbuddy=baseURL/旧草稿=baseUrl,
+  // 兜底探代理根 /health,不再恒退化探根)
   const firstChange = changes[0];
   if (firstChange) {
     if (selected.type === "proxy") {
@@ -202,8 +239,13 @@ export async function runEngine(
         opts.probe ??
         (async (o: { baseUrl: string }) =>
           probeProxy({ baseUrl: o.baseUrl, timeoutMs: 3000 }));
+      const patch = firstChange.patch as {
+        baseUrl?: string;
+        baseURL?: string;
+        env?: { ANTHROPIC_BASE_URL?: string };
+      };
       const baseUrl = String(
-        (firstChange.patch as { baseUrl?: string }).baseUrl ?? "http://127.0.0.1:8420",
+        patch.env?.ANTHROPIC_BASE_URL ?? patch.baseURL ?? patch.baseUrl ?? "http://127.0.0.1:8420",
       );
       verify = await probe({ baseUrl });
     } else if (selected.mcpServers) {

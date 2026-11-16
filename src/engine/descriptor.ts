@@ -37,6 +37,8 @@ export interface HarnessDescriptor {
   /** 多记忆系统预留(一期固定 tdai) */
   memoryProvider?: string;
   hooks?: Record<string, string>;
+  /** 凭据提示(Q12 分档):内置 adapter 告知用户凭据谁填/填哪/防入库——CLI plan 输出 */
+  credentialNote?: string;
 }
 
 const CHANNEL_TYPES = new Set(["proxy", "hook+mcp", "mcp", "guide"]);
