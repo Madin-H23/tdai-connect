@@ -1,10 +1,12 @@
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { parse as parseToml } from "smol-toml";
 import { mergeConfig } from "../config-writer/config-writer.js";
 import { recordChange } from "../ledger/ledger.js";
 import { probeProxy } from "../probe/probe.js";
+import { installHooks } from "../hooks/zcode.js";
 import type { ChannelSpec, HarnessDescriptor } from "./descriptor.js";
 
 /**
@@ -27,6 +29,11 @@ export interface EngineOptions {
   /** 探针注入(测试 stub / 真探针),不真连网络 */
   probe?: (opts: { baseUrl: string }) => Promise<{ ok: boolean; detail: string }>;
   mode: "plan" | "apply";
+  /**
+   * hook+mcp 通道安装的 HOME 根(T12):缺省 HOME→USERPROFILE→homedir()(与 detect 同源)。
+   * 测试必须注入沙箱临时目录——严禁让 hook 安装触碰真实 ~/.zcode/cli/config.json(生产态)。
+   */
+  home?: string;
 }
 
 export interface PlanChange {
@@ -68,7 +75,9 @@ function flattenKeys(obj: Record<string, unknown>, prefix: string): string[] {
 function channelExecutable(ch: ChannelSpec): boolean {
   if (ch.type === "proxy") return !!ch.write;
   if (ch.type === "mcp") return !!ch.mcpServers;
-  return false; // guide/hook+mcp 无声明式写入,视为不可执行(降级)
+  // hook+mcp(T12):代码钩子安装器(installHooks)——非声明式写入但可执行,不降级
+  if (ch.type === "hook+mcp") return !!ch.hook;
+  return false; // guide 仅输出指引,无写入,视为不可执行(降级)
 }
 
 function selectChannel(
@@ -197,6 +206,109 @@ function dshPatchMerge(rawText: string, template: Record<string, unknown>, file:
   return stringifyYaml(arr);
 }
 
+/**
+ * hook+mcp 通道(T12):代码钩子安装(脚本落位 + config hooks 注册),经 T03 账本聚合事务。
+ * 独立于声明式 config merge 路径——三文件写入由 installHooks 一次性完成,故在 runEngine
+ * 选通道后早返回,不进入通用 for 循环(否则会对同一文件二次写入、账本幂等失真)。
+ * 安全:home 须由调用方显式注入(测试=沙箱 HOME);缺省取 HOME 环境变量,绝不触碰未知目录。
+ */
+async function runHookChannel(
+  d: HarnessDescriptor,
+  selected: ChannelSpec,
+  opts: EngineOptions,
+  configFileFound: boolean,
+  degradedFrom: string | undefined,
+  degradeNotice: string | undefined,
+): Promise<EngineResult> {
+  const h = selected.hook!;
+  // P1:HOME 兜底链与 detect(joinHome=homedir())同源——Windows 原生无 HOME 用 USERPROFILE/homedir()
+  const home = opts.home ?? process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+  const cfgPath = join(home, ".zcode", "cli", "config.json");
+  const capturePath = join(home, ".zcode", "hooks", "tdai-capture.mjs");
+  const recallPath = join(home, ".zcode", "hooks", "tdai-recall-inject.mjs");
+  // P3:changes.patch 描述真实安装语义(非实际 config merge),避免 CLI plan 误当写入键值
+  const changes: PlanChange[] = [
+    { file: cfgPath, patch: { hooks: { events: "注册 UserPromptSubmit(recall)/Stop(capture) 两条 process hook(保留用户自有 hook)" } } },
+    { file: capturePath, patch: { hook: "tdai-capture.mjs(env 驱动模板落位)" } },
+    { file: recallPath, patch: { hook: "tdai-recall-inject.mjs(env 驱动模板落位)" } },
+  ];
+
+  // P1:apply/plan 共用损坏 config 闸(对齐全仓「解析失败中文出口、不静默覆盖」)。
+  // config 存在但 JSON 损坏 → 抛中文错中止,不交给安装器当新建覆盖。
+  if (existsSync(cfgPath)) {
+    const raw = readFileSync(cfgPath, "utf-8");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      throw new Error(
+        `配置文件解析失败(疑似损坏),已中止 hook 安装避免覆盖:${cfgPath};底层:${(e instanceof Error ? e.message : String(e)).slice(0, 120)};请先修复或手动处理后重试`,
+      );
+    }
+    // 顶层形态闸:null/数组/标量拒绝(对齐 parseConfigFile),防英文裸抛与幂等误判
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(
+        `配置文件顶层不是映射(format=json),已中止 hook 安装避免覆盖:${cfgPath};请检查文件结构后重试`,
+      );
+    }
+  }
+  const base = {
+    descriptorId: d.id,
+    configFileFound,
+    selectedChannel: selected,
+    ...(degradedFrom ? { degradedFrom, degradeNotice } : {}),
+  };
+
+  // 幂等判定跨全部 hook 分组(与 installHooks 同判据),plan/apply 同源
+  const registeredAcrossGroups = (): { up: boolean; stop: boolean } => {
+    if (!existsSync(cfgPath)) return { up: false, stop: false };
+    const cur = JSON.parse(readFileSync(cfgPath, "utf-8")) as {
+      hooks?: { events?: Record<string, Array<{ hooks: Array<{ args?: string[] }> }>> };
+    };
+    const has = (event: string, marker: string): boolean =>
+      (cur.hooks?.events?.[event] ?? []).some((g) =>
+        (g.hooks ?? []).some((h) => h.args?.[0]?.includes(marker)),
+      );
+    return {
+      up: has("UserPromptSubmit", "tdai-recall-inject.mjs"),
+      stop: has("Stop", "tdai-capture.mjs"),
+    };
+  };
+
+  // plan 预扫幂等(只读):config 已注册两 hook 即 scanReused,不写盘
+  if (opts.mode === "plan") {
+    // 损坏 config 已在上方闸抛错;此处解析不会再失败
+    const reg = registeredAcrossGroups();
+    const scriptsIntact = existsSync(capturePath) && existsSync(recallPath);
+    const scanReused = reg.up && reg.stop && scriptsIntact;
+    return { ...base, changes: scanReused ? [] : changes, scanReused };
+  }
+
+  // apply:installHooks 完成脚本落位+config 注册+聚合账本(一次事务)
+  const installed = await installHooks({
+    home,
+    gatewayUrl: h.gatewayUrl,
+    nodeBin: h.nodeBin ?? process.execPath,
+    ledgerPath: opts.ledgerPath, // 统一账本:引擎 opts.ledgerPath 与 rollback(txId) 同源
+  });
+  // P3:verify 幂等路径也复核 config 注册仍在+脚本存在,不做无条件假绿
+  const reg = registeredAcrossGroups();
+  const scriptsOk = installed.scripts.every((p) => existsSync(p));
+  const verify = {
+    ok: reg.up && reg.stop && scriptsOk,
+    detail: installed.scanReused
+      ? `hook 幂等复核:config 注册${reg.up && reg.stop ? "在" : "缺失"}/脚本${scriptsOk ? "齐" : "缺"}`
+      : `hook 脚本落位 ${installed.scripts.length} 个 + config hooks 注册(txId=${installed.txId})`,
+  };
+  return {
+    ...base,
+    changes: installed.scanReused ? [] : changes,
+    txId: installed.txId,
+    verify,
+    scanReused: installed.scanReused,
+  };
+}
+
 export async function runEngine(
   d: HarnessDescriptor,
   opts: EngineOptions,
@@ -214,6 +326,13 @@ export async function runEngine(
   const hookApply = d.hooks?.apply;
 
   const { selected, degradedFrom, degradeNotice } = selectChannel(d.channels);
+
+  // hook+mcp 通道(T12):代码钩子安装走独立路径(三文件聚合事务),不进入声明式 merge 循环。
+  // 条件含 channelExecutable——安装器声明缺失/被破坏时不早返回,落 unexecutable 抛错(不静默空产出)。
+  if (selected.type === "hook+mcp" && selected.hook && channelExecutable(selected)) {
+    return runHookChannel(d, selected, opts, configFileFound, degradedFrom, degradeNotice);
+  }
+
   const changes: PlanChange[] = [];
   let keys: string[] = [];
   let unexecutable: true | undefined;

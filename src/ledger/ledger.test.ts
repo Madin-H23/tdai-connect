@@ -189,4 +189,47 @@ describe("T03 审查修复(四件套闭环)", () => {
       recordChange("relative/f.txt", "x", { ledgerPath, tool: "ok" }),
     ).toThrow(/绝对路径/);
   });
+
+  // T12 审查 P1-3:同 txId 多 entry 聚合回滚 + 备份缺失预检(阶段一全只读,不动任何文件)
+  it("T12: 同 txId 三文件聚合回滚(单事务一次还原)", () => {
+    const f1 = join(dir, "agg1.txt");
+    const f2 = join(dir, "agg2.txt");
+    const f3 = join(dir, "agg3.txt");
+    writeFileSync(f1, "a1", "utf-8"); // beforeExisted=true
+    writeFileSync(f2, "a2", "utf-8");
+    const tx = recordChange(f1, "b1", { ledgerPath, tool: "T12-test" });
+    recordChange(f2, "b2", { ledgerPath, tool: "T12-test", txId: tx.txId });
+    recordChange(f3, "b3", { ledgerPath, tool: "T12-test", txId: tx.txId }); // 新建文件
+    rollback(tx.txId, { ledgerPath });
+    expect(readFileSync(f1, "utf-8")).toBe("a1");
+    expect(readFileSync(f2, "utf-8")).toBe("a2");
+    expect(existsSync(f3)).toBe(false); // 新建回滚=删除
+    const state = readLedger({ ledgerPath });
+    expect(state.entries.filter((e) => e.txId === tx.txId).every((e) => e.rolledBack)).toBe(true);
+  });
+
+  it("T12: 多 entry 中一条漂移→全体不还原(阶段一短路)", () => {
+    const f1 = join(dir, "dr1.txt");
+    const f2 = join(dir, "dr2.txt");
+    writeFileSync(f1, "a1", "utf-8");
+    writeFileSync(f2, "a2", "utf-8");
+    const tx = recordChange(f1, "b1", { ledgerPath, tool: "T12-test" });
+    recordChange(f2, "b2", { ledgerPath, tool: "T12-test", txId: tx.txId });
+    writeFileSync(f1, "external-edit", "utf-8"); // f1 漂移
+    expect(() => rollback(tx.txId, { ledgerPath })).toThrow(LedgerFileDriftedError);
+    expect(readFileSync(f2, "utf-8")).toBe("b2"); // f2 未被还原(阶段一短路)
+  });
+
+  it("T12: 备份缺失→阶段一中止且不动任何文件(消除半还原态)", () => {
+    const f1 = join(dir, "bk1.txt");
+    const f2 = join(dir, "bk2.txt");
+    writeFileSync(f1, "a1", "utf-8");
+    writeFileSync(f2, "a2", "utf-8");
+    const tx = recordChange(f1, "b1", { ledgerPath, tool: "T12-test" });
+    const second = recordChange(f2, "b2", { ledgerPath, tool: "T12-test", txId: tx.txId });
+    rmSync(second.backupPath); // 删 f2 备份
+    expect(() => rollback(tx.txId, { ledgerPath })).toThrow(LedgerCorruptedError);
+    expect(readFileSync(f1, "utf-8")).toBe("b1"); // f1 未被还原(半还原态消除)
+    expect(readFileSync(f2, "utf-8")).toBe("b2");
+  });
 });

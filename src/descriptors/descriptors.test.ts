@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify, parse } from "yaml";
@@ -12,6 +12,7 @@ import {
 } from "./opencode.js";
 import { qwenCodeDescriptor } from "./qwen-code.js";
 import { antigravityDescriptor } from "./antigravity.js";
+import { zcodeDescriptor } from "./zcode.js";
 import { validateDescriptor, loadDescriptor } from "../engine/descriptor.js";
 import { runEngine } from "../engine/engine.js";
 
@@ -27,7 +28,7 @@ import { runEngine } from "../engine/engine.js";
  */
 
 describe("T07 内置描述文件注册表(index.ts)", () => {
-  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08-T11 追加后为十家)", () => {
+  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08-T12 追加后为十一家)", () => {
     const expected = [
       "antigravity-cli",
       "claude-code",
@@ -39,6 +40,7 @@ describe("T07 内置描述文件注册表(index.ts)", () => {
       "opencode",
       "qwen-code",
       "workbuddy",
+      "zcode",
     ];
     expect([...BUILT_IN_IDS].sort()).toEqual(expected);
     expect(listBuiltIn().map((d) => d.id).sort()).toEqual(expected);
@@ -607,10 +609,10 @@ function isAbs(p: string): boolean {
 
 /** T10 opencode 双模板(issue #10):官方 adapters/opencode/ 双模板+validate.js 语义收编。 */
 describe("T10 opencode 双模板(版本分叉+validate.js 语义吸收)", () => {
-  it("GWT: 内置清单含 opencode(T11 后为十家)", () => {
+  it("GWT: 内置清单含 opencode(T12 后为十一家)", () => {
     const ids = [...BUILT_IN_IDS].sort();
     expect(ids).toContain("opencode");
-    expect(ids).toHaveLength(10);
+    expect(ids).toHaveLength(11);
     expect(listBuiltIn().map((d) => d.id)).toContain("opencode");
   });
 
@@ -749,11 +751,12 @@ describe("T10 opencode 双模板(版本分叉+validate.js 语义吸收)", () => 
 
 /** T11 伪装+mcp 特殊双家(issue #11):qwen-code 伪装 codebuddy + antigravity-cli mcp 通道。 */
 describe("T11 qwen-code 伪装 + antigravity-cli mcp 双家", () => {
-  it("GWT: 内置清单演进为十家(含 qwen-code/antigravity-cli)", () => {
+  it("GWT: 内置清单演进为十一家(含 qwen-code/antigravity-cli/zcode)", () => {
     const ids = [...BUILT_IN_IDS];
     expect(ids).toContain("qwen-code");
     expect(ids).toContain("antigravity-cli");
-    expect(ids).toHaveLength(10);
+    expect(ids).toContain("zcode");
+    expect(ids).toHaveLength(11);
     expect(listBuiltIn().map((d) => d.id)).toContain("qwen-code");
     expect(listBuiltIn().map((d) => d.id)).toContain("antigravity-cli");
   });
@@ -880,6 +883,104 @@ describe("T11 qwen-code 伪装 + antigravity-cli mcp 双家", () => {
       expect(second.changes).toEqual([]);
     } finally {
       rmSync(tmp11b, { recursive: true, force: true });
+    }
+  });
+});
+
+/** T12 zcode hook+mcp 实证载体(issue #12):收编三脚本为 env 驱动通用模板,引擎分派安装。 */
+describe("T12 zcode hook+mcp 实证载体", () => {
+  it("descriptor 形态: hook+mcp 通道 + hook 安装声明 + 沙箱隔离文案", () => {
+    const d = zcodeDescriptor();
+    expect(validateDescriptor(d), "zcode schema").toEqual([]);
+    expect(d.id).toBe("zcode");
+    expect(d.detect.configFile).toMatch(/\.zcode[\\/]cli[\\/]config\.json$/);
+    const ch = d.channels[0];
+    expect(ch.type).toBe("hook+mcp");
+    expect(ch.hook?.installer).toBe("zcode-process-hooks");
+    expect(ch.hook?.gatewayUrl).toMatch(/8420/);
+    expect(d.hardNotes?.join(" ")).toMatch(/mcp|recall|capture/);
+    expect(d.hardNotes?.join(" ")).toMatch(/HOME|沙箱|PII|凭据/);
+  });
+
+  it("反向: hook+mcp 缺 hook 安装声明 → apply 抛错(不静默空产出)", async () => {
+    const d = zcodeDescriptor();
+    d.channels[0].hook = undefined;
+    expect(validateDescriptor(d).some((e) => e.includes("hook+mcp"))).toBe(true);
+    const invalidHome = mkdtempSync(join(tmpdir(), "tdai-t12-invalid-"));
+    try {
+      await expect(
+        runEngine(d, {
+          workDir: invalidHome,
+          ledgerPath: join(invalidHome, "l.json"),
+          home: invalidHome,
+          mode: "apply",
+        }),
+      ).rejects.toThrow(/不可执行|hook/i);
+    } finally {
+      rmSync(invalidHome, { recursive: true, force: true });
+    }
+  });
+
+  it("审查 P1: hook+mcp apply/plan 遇损坏 config → 抛中文错且不覆盖(对齐全仓契约)", async () => {
+    const tmpBad = mkdtempSync(join(tmpdir(), "tdai-t12-badcfg-"));
+    const home = join(tmpBad, "home");
+    const cfgPath = join(home, ".zcode", "cli", "config.json");
+    try {
+      mkdirSync(join(home, ".zcode", "cli"), { recursive: true });
+      const bad = '{"hooks": { BROKEN';
+      writeFileSync(cfgPath, bad, "utf-8"); // 沙箱 HOME 下的损坏配置
+      const d = zcodeDescriptor();
+      const base = { workDir: tmpBad, ledgerPath: join(tmpBad, "l.json"), home };
+      await expect(runEngine(d, { ...base, mode: "plan" })).rejects.toThrow(/配置.*损坏|解析失败/);
+      await expect(runEngine(d, { ...base, mode: "apply" })).rejects.toThrow(/配置.*损坏|解析失败/);
+      expect(readFileSync(cfgPath, "utf-8")).toBe(bad); // 原字节未动
+    } finally {
+      rmSync(tmpBad, { recursive: true, force: true });
+    }
+  });
+
+  it("GWT e2e: 沙箱 HOME apply→脚本落位+config 注册→幂等不重复→rollback 全还原", async () => {
+    const { rollback } = await import("../ledger/ledger.js");
+    const tmp12 = mkdtempSync(join(tmpdir(), "tdai-t12-e2e-"));
+    const home = join(tmp12, "home");
+    const ledgerPath = join(tmp12, "l.json");
+    try {
+      const d = zcodeDescriptor();
+      const base = {
+        workDir: tmp12,
+        ledgerPath,
+        home,
+        probe: async () => ({ ok: true, detail: "stub" }),
+      };
+      // plan: hook+mcp 通道可执行(不再 unexecutable 抛错)
+      const plan = await runEngine(d, { ...base, mode: "plan" });
+      expect(plan.selectedChannel.type).toBe("hook+mcp");
+      expect(plan.unexecutable).toBeUndefined();
+
+      // apply:脚本落位 + config hooks 注册
+      const applied = await runEngine(d, { ...base, mode: "apply" });
+      expect(applied.txId).toBeTruthy();
+      expect(existsSync(join(home, ".zcode", "hooks", "tdai-capture.mjs"))).toBe(true);
+      expect(existsSync(join(home, ".zcode", "hooks", "tdai-recall-inject.mjs"))).toBe(true);
+      const cfgPath = join(home, ".zcode", "cli", "config.json");
+      const cfg = JSON.parse(readFileSync(cfgPath, "utf-8"));
+      expect(cfg.hooks.enabled).toBe(true);
+      expect(cfg.hooks.events.UserPromptSubmit[0].hooks[0].args[0]).toMatch(/tdai-recall-inject\.mjs$/);
+      expect(cfg.hooks.events.Stop[0].hooks[0].args[0]).toMatch(/tdai-capture\.mjs$/);
+
+      // 幂等:二次 apply 不重复写、scanReused=true
+      const second = await runEngine(d, { ...base, mode: "apply" });
+      expect(second.scanReused).toBe(true);
+      const cfg2 = JSON.parse(readFileSync(cfgPath, "utf-8"));
+      expect(cfg2.hooks.events.UserPromptSubmit[0].hooks).toHaveLength(1);
+
+      // rollback:三文件全还原(首次 apply 三文件皆新建→回滚全删除,恢复未安装态)
+      rollback(applied.txId as string, { ledgerPath });
+      expect(existsSync(join(home, ".zcode", "hooks", "tdai-capture.mjs"))).toBe(false);
+      expect(existsSync(join(home, ".zcode", "hooks", "tdai-recall-inject.mjs"))).toBe(false);
+      expect(existsSync(cfgPath), "config 回滚删除(新建文件)").toBe(false);
+    } finally {
+      rmSync(tmp12, { recursive: true, force: true });
     }
   });
 });

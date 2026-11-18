@@ -167,13 +167,16 @@ export function readLedger(opts: LedgerOptions): {
 export function recordChange(
   file: string,
   newContent: string,
-  opts: LedgerOptions & { tool: string; keys?: string[] },
+  opts: LedgerOptions & { tool: string; keys?: string[]; txId?: string },
 ): TxResult {
   assertValidInputs(file, opts.ledgerPath, opts.tool);
   const { entries, corrupted } = readLedgerRaw(opts.ledgerPath);
   if (corrupted) throw new LedgerCorruptedError("记录前检测到账本损坏");
   const existed = existsSync(file);
-  const txId = randomUUID();
+  // txId 可选注入(T12):同一次逻辑事务涉及多文件时,调用方用首个 recordChange 返回的
+  // txId 续写其余文件;rollback 聚合回滚同 txId 的全部条目。缺省仍每文件独立 txId
+  // (T01-T11 单 entry 事务行为完全不变)。
+  const txId = opts.txId ?? randomUUID();
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   const txShort = txId.slice(0, 8); // 审查 P2-6:防同毫秒碰撞
   const backupPath = `${file}.bak-${opts.tool}-${ts}-${txShort}`;
@@ -208,16 +211,9 @@ export function recordChange(
   return { txId, backupPath };
 }
 
-/** 按账本回滚:漂移检测(afterHash)→ 逐字节还原(或删除新建文件);条目标记 rolledBack。 */
-export function rollback(txId: string, opts: LedgerOptions): void {
-  const { entries, corrupted } = readLedgerRaw(opts.ledgerPath);
-  if (corrupted) throw new LedgerCorruptedError("回滚前检测到账本损坏");
-  const entry = entries.find((e) => e.txId === txId);
-  if (!entry) throw new LedgerUnknownTxError(txId);
-  if (entry.rolledBack) throw new LedgerAlreadyRolledBackError(txId);
-
+/** 单条漂移检测(审查 P1-3):apply 后文件被外部改动 → 拒绝回滚,人工确认。 */
+function assertNotDrifted(entry: LedgerEntry): void {
   const fileExists = existsSync(entry.file);
-  // 漂移检测(审查 P1-3):apply 后文件被外部改动 → 拒绝回滚,人工确认
   if (fileExists) {
     const currentHash = sha256(readFileSync(entry.file, "utf-8"));
     if (currentHash !== entry.afterHash) {
@@ -230,7 +226,11 @@ export function rollback(txId: string, opts: LedgerOptions): void {
     throw new LedgerFileDriftedError(entry.file, "文件已被外部删除");
   }
   // beforeExisted=false 且文件已不存在 → 已是目标状态,直接标记 rolledBack
+}
 
+/** 单条逐字节还原(或删除新建文件),调用前须已过 assertNotDrifted。 */
+function restoreEntry(entry: LedgerEntry): void {
+  const fileExists = existsSync(entry.file);
   if (entry.beforeExisted) {
     if (!existsSync(entry.backupPath)) {
       throw new LedgerCorruptedError(`备份文件缺失: ${entry.backupPath}`);
@@ -240,5 +240,30 @@ export function rollback(txId: string, opts: LedgerOptions): void {
     rmSync(entry.file, { force: true }); // 新建文件回滚=删除(仍存在时)
   }
   entry.rolledBack = true;
+}
+
+/**
+ * 按账本回滚:漂移检测(afterHash)→ 逐字节还原(或删除新建文件);条目标记 rolledBack。
+ * T12 扩展:同一 txId 可对应多条 entry(逻辑事务涉及多文件,如 hook 安装=config+两脚本),
+ * 回滚聚合该 txId 下全部未回滚条目。两阶段(先全体漂移检测、再全体还原)避免中途
+ * 部分文件已还原而其余漂移抛错导致的不一致。单 entry 事务行为与 T01-T11 完全一致。
+ */
+export function rollback(txId: string, opts: LedgerOptions): void {
+  const { entries, corrupted } = readLedgerRaw(opts.ledgerPath);
+  if (corrupted) throw new LedgerCorruptedError("回滚前检测到账本损坏");
+  const matched = entries.filter((e) => e.txId === txId);
+  if (matched.length === 0) throw new LedgerUnknownTxError(txId);
+  const pending = matched.filter((e) => !e.rolledBack);
+  if (pending.length === 0) throw new LedgerAlreadyRolledBackError(txId);
+
+  // 阶段一(全只读):全体漂移检测 + 备份存在预检——把可预见的失败前移到动手还原之前,
+  //   避免「还原 f1 后 f2 因备份缺失抛错」的半还原态(审查 P1-3 实证探针 A)。
+  for (const entry of pending) {
+    assertNotDrifted(entry);
+    if (entry.beforeExisted && !existsSync(entry.backupPath)) {
+      throw new LedgerCorruptedError(`备份文件缺失,回滚中止(未改动任何文件): ${entry.backupPath}`);
+    }
+  }
+  for (const entry of pending) restoreEntry(entry); // 阶段二:全体还原
   writeLedger(opts.ledgerPath, entries);
 }
