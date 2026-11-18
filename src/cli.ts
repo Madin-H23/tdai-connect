@@ -60,6 +60,11 @@ async function runConnect(args: {
   opts: Record<string, string | boolean | undefined>;
 }): Promise<void> {
   const { harness, opts } = args;
+  // 审查 P3-4:--opencode-version 仅对内置 opencode 生效,其余分支显式报互斥(不静默吞 flag)
+  const versionFlagGiven = opts.opencodeVersion !== undefined;
+  if (versionFlagGiven && (opts.new === true || opts.detect === true)) {
+    throw new Error("--opencode-version 与 --new/--detect 互斥:该 flag 仅对 connect <内置 opencode id> 生效");
+  }
 
   if (opts.new === true) {
     // flag 互斥(T05b 审查 P2-5):--new 与 --detect/--best 同给时后者会被静默吞,明示报错
@@ -152,9 +157,17 @@ async function runConnect(args: {
   if (!guard.ok) throw new Error(guard.message ?? "--yes 不生效");
 
   if (!looksLikePath) {
-    // 内置 id(T07 起逐家落地;未知 id 报内置清单)
-    descriptor = getBuiltIn(harness);
+    // 内置 id(T07 起逐家落地;未知 id 报内置清单);opencode 传版本显式选择(T10)
+    if (harness !== "opencode" && versionFlagGiven) {
+      throw new Error(`--opencode-version 仅对内置 opencode 生效,当前 harness「${harness}」不支持该 flag`);
+    }
+    descriptor = getBuiltIn(harness, {
+      opencodeVersion: cleanStr(opts.opencodeVersion as string | undefined),
+    });
   } else {
+    if (versionFlagGiven) {
+      throw new Error("--opencode-version 仅对内置 opencode 生效,外挂描述文件请在 YAML 中自行声明版本形态");
+    }
     const abs = resolve(harness);
     if (!existsSync(abs)) throw new Error(`描述文件不存在:${abs}`);
     descriptor = loadDescriptor(readFileSync(abs, "utf-8"));
@@ -236,6 +249,7 @@ export function buildProgram(): Command {
     .option("--best", "自动选最高可用通道(检测到自定义供应商时显著提示接管代价)")
     .option("--apply", "执行写入(默认 plan 只读预览)")
     .option("--yes", "跳过确认(仅限 header 预选通道,T08 落地后生效)")
+    .option("--opencode-version <v>", "opencode 版本(1.x|2.0;不指定则读现有配置自动判定,无法判定明示两种选择)")
     .option("--id <id>", "--new: harness 标识")
     .option("--config-file <path>", "--new: 配置文件绝对路径")
     .option("--protocol <p>", "--new: 协议(openai-chat|anthropic-messages|openai-responses)")
