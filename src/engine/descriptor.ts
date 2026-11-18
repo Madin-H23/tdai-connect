@@ -38,6 +38,19 @@ export interface ChannelSpec {
     /** stdio:启动参数 */
     args?: string[];
   };
+  /**
+   * hook+mcp 通道安装声明(T12):代码钩子安装器(非声明式写入)。
+   * 引擎 apply 分派到内置安装器,在调用方注入的沙箱 HOME 下落位脚本+注册 config;
+   * gatewayUrl 是 capture/recall 端点(MemoryCore 数据面 8420),nodeBin 缺省 process.execPath。
+   */
+  hook?: {
+    /** 内置安装器白名单标识(未知值拒绝,防静默空转) */
+    installer: string;
+    /** Gateway URL(capture/recall 端点) */
+    gatewayUrl: string;
+    /** node 可执行文件;缺省 process.execPath */
+    nodeBin?: string;
+  };
 }
 
 export interface HarnessDescriptor {
@@ -65,6 +78,8 @@ const FORMATS = new Set(["json", "yaml", "toml"]);
 const KNOWN_HOOKS = new Set(["dsh-patch-merge"]);
 /** mcp transport 白名单(T11/#24:未知值静默落旧 url 会语义分歧) */
 const MCP_TRANSPORTS = new Set(["stdio", "httpUrl", "sse", "url-legacy"]);
+/** 内置 hook 安装器白名单(T12:未知值静默空转会误导用户,显式拒绝) */
+const HOOK_INSTALLERS = new Set(["zcode-process-hooks"]);
 
 export function loadDescriptor(yamlText: string): HarnessDescriptor {
   // 空/非对象 YAML 文档 → 空对象,交由 validateDescriptor 报缺字段(不裸崩,审查 P2-4)
@@ -121,6 +136,24 @@ export function validateDescriptor(d: HarnessDescriptor): string[] {
       }
       if (ch.mcpServers?.command !== undefined && typeof ch.mcpServers.command !== "string") {
         errors.push("mcpServers.command 须为字符串");
+      }
+      // hook+mcp 通道(T12):须声明 hook 安装器,否则不可执行(避免静默降级/空转)
+      if (ch.type === "hook+mcp") {
+        if (!ch.hook) {
+          errors.push("hook+mcp 通道须声明 hook 安装信息(installer/gatewayUrl)");
+        } else {
+          if (!HOOK_INSTALLERS.has(ch.hook.installer)) {
+            errors.push(
+              `hook.installer 非法: ${String(ch.hook.installer)}(允许 ${[...HOOK_INSTALLERS].join("/")})`,
+            );
+          }
+          if (!ch.hook.gatewayUrl || typeof ch.hook.gatewayUrl !== "string") {
+            errors.push("hook.gatewayUrl 须为非空字符串(capture/recall 端点)");
+          }
+          if (ch.hook.nodeBin !== undefined && typeof ch.hook.nodeBin !== "string") {
+            errors.push("hook.nodeBin 须为字符串");
+          }
+        }
       }
     }
   }
