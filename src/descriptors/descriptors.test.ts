@@ -10,6 +10,8 @@ import {
   validateOpencodeConfig,
   resolveOpencodeDescriptor,
 } from "./opencode.js";
+import { qwenCodeDescriptor } from "./qwen-code.js";
+import { antigravityDescriptor } from "./antigravity.js";
 import { validateDescriptor, loadDescriptor } from "../engine/descriptor.js";
 import { runEngine } from "../engine/engine.js";
 
@@ -25,8 +27,9 @@ import { runEngine } from "../engine/engine.js";
  */
 
 describe("T07 内置描述文件注册表(index.ts)", () => {
-  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08/T09/T10 追加后为八家)", () => {
-    expect([...BUILT_IN_IDS].sort()).toEqual([
+  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08-T11 追加后为十家)", () => {
+    const expected = [
+      "antigravity-cli",
       "claude-code",
       "codebuddy",
       "codex",
@@ -34,18 +37,11 @@ describe("T07 内置描述文件注册表(index.ts)", () => {
       "hermes",
       "openclaw",
       "opencode",
+      "qwen-code",
       "workbuddy",
-    ]);
-    expect(listBuiltIn().map((d) => d.id).sort()).toEqual([
-      "claude-code",
-      "codebuddy",
-      "codex",
-      "dsh",
-      "hermes",
-      "openclaw",
-      "opencode",
-      "workbuddy",
-    ]);
+    ];
+    expect([...BUILT_IN_IDS].sort()).toEqual(expected);
+    expect(listBuiltIn().map((d) => d.id).sort()).toEqual(expected);
   });
 
   it("GWT: 每家 loadDescriptor+validateDescriptor 零错误且写入目标为运行时绝对路径", () => {
@@ -611,10 +607,10 @@ function isAbs(p: string): boolean {
 
 /** T10 opencode 双模板(issue #10):官方 adapters/opencode/ 双模板+validate.js 语义收编。 */
 describe("T10 opencode 双模板(版本分叉+validate.js 语义吸收)", () => {
-  it("GWT: 内置清单演进为八家(含 opencode)", () => {
+  it("GWT: 内置清单含 opencode(T11 后为十家)", () => {
     const ids = [...BUILT_IN_IDS].sort();
     expect(ids).toContain("opencode");
-    expect(ids).toHaveLength(8);
+    expect(ids).toHaveLength(10);
     expect(listBuiltIn().map((d) => d.id)).toContain("opencode");
   });
 
@@ -747,6 +743,143 @@ describe("T10 opencode 双模板(版本分叉+validate.js 语义吸收)", () => 
       }
     } finally {
       rmSync(tmp10, { recursive: true, force: true });
+    }
+  });
+});
+
+/** T11 伪装+mcp 特殊双家(issue #11):qwen-code 伪装 codebuddy + antigravity-cli mcp 通道。 */
+describe("T11 qwen-code 伪装 + antigravity-cli mcp 双家", () => {
+  it("GWT: 内置清单演进为十家(含 qwen-code/antigravity-cli)", () => {
+    const ids = [...BUILT_IN_IDS];
+    expect(ids).toContain("qwen-code");
+    expect(ids).toContain("antigravity-cli");
+    expect(ids).toHaveLength(10);
+    expect(listBuiltIn().map((d) => d.id)).toContain("qwen-code");
+    expect(listBuiltIn().map((d) => d.id)).toContain("antigravity-cli");
+  });
+
+  it("qwen-code 伪装形态:写 ~/.qwen/settings.json + modelProviders.openai + baseUrl 落点 /codebuddy/", () => {
+    const d = qwenCodeDescriptor();
+    expect(validateDescriptor(d), "qwen schema").toEqual([]);
+    expect(d.id).toBe("qwen-code");
+    expect(d.detect.configFile).toMatch(/\.qwen[\\/]settings\.json$/);
+    const ch = d.channels[0];
+    expect(ch.type).toBe("proxy");
+    expect(ch.protocol).toBe("openai-chat");
+    expect(ch.write?.format).toBe("json");
+    // qwen 官方形态:modelProviders/security/model 三键在 settings.json 根层(无 anchor)
+    expect(ch.write?.anchor).toBeUndefined();
+    const tpl = ch.template as Record<string, any>;
+    const item = tpl.modelProviders.openai[0];
+    expect(Array.isArray(tpl.modelProviders.openai)).toBe(true);
+    // 伪装落点 /codebuddy/<spaceId>(非 /qwen-code/,后者 404)
+    expect(item.baseUrl).toMatch(/\/codebuddy\/default$/);
+    expect(item.baseUrl).not.toMatch(/\/qwen-code\//);
+    expect(item.id).toBeTruthy();
+    expect(item.name).toBeTruthy();
+    expect(item.envKey).toBeTruthy();
+    // 审查 P2-1:selectedType/model.name 必写
+    expect(tpl.security.auth.selectedType).toBe("openai");
+    expect(tpl.model.name).toBeTruthy();
+    // 凭据分档:envKey 引用,模板无明文凭据字面量
+    expect(JSON.stringify(tpl)).not.toMatch(/sk-|token/i);
+    // 伪装代价文案须在 hardNotes
+    expect(d.hardNotes?.join(" ")).toMatch(/伪装|失真|codebuddy/);
+  });
+
+  it("antigravity-cli:仅 mcp 通道(无 proxy)+ 全局 mcp_config.json + transport=stdio", () => {
+    const d = antigravityDescriptor();
+    expect(validateDescriptor(d), "antigravity schema").toEqual([]);
+    expect(d.id).toBe("antigravity-cli");
+    // 取证结论:proxy 不可行,仅 mcp 通道
+    const types = d.channels.map((c) => c.type);
+    expect(types).not.toContain("proxy");
+    expect(types).toContain("mcp");
+    // 全局路径(workspace 级被 CLI 忽略)
+    const mcp = d.channels.find((c) => c.type === "mcp")!.mcpServers!;
+    expect(mcp.file).toMatch(/\.gemini[\\/]config[\\/]mcp_config\.json$/);
+    expect(mcp.transport).toBe("stdio");
+    expect(mcp.serverName).toBeTruthy();
+    // hardNotes 明示路径漂移 + 无 proxy 全量通道
+    expect(d.hardNotes?.join(" ")).toMatch(/ignore|忽略|workspace|agents/);
+    expect(d.hardNotes?.join(" ")).toMatch(/proxy|检索|mcp/);
+  });
+
+  it("GWT: transport 非法值被 schema 拒绝", () => {
+    const d = antigravityDescriptor();
+    const mcp = d.channels.find((c) => c.type === "mcp")!.mcpServers!;
+    (mcp as { transport?: string }).transport = "bogus";
+    expect(validateDescriptor(d).some((e) => e.includes("transport"))).toBe(true);
+  });
+
+  it("fixture e2e: qwen 伪装写入 + antigravity mcp stdio 注册,各自 apply→verify→rollback", async () => {
+    const { rollback } = await import("../ledger/ledger.js");
+    const tmp11 = mkdtempSync(join(tmpdir(), "tdai-t11-e2e-"));
+    try {
+      // qwen-code:写入 modelProviders.openai 数组
+      const qd = qwenCodeDescriptor();
+      const qcfg = join(tmp11, "qwen-settings.json");
+      const qch = qd.channels[0];
+      qch.write!.file = qcfg;
+      qd.detect.configFile = qcfg;
+      const qApplied = await runEngine(qd, {
+        workDir: tmp11,
+        ledgerPath: join(tmp11, "q.json"),
+        mode: "apply",
+        probe: async () => ({ ok: true, detail: "stub" }),
+      });
+      expect(qApplied.txId).toBeTruthy();
+      const qWritten = JSON.parse(readFileSync(qcfg, "utf-8"));
+      expect(qWritten.modelProviders.openai[0].baseUrl).toMatch(/\/codebuddy\/default$/);
+      rollback(qApplied.txId as string, { ledgerPath: join(tmp11, "q.json") });
+      expect(existsSync(qcfg)).toBe(false);
+
+      // antigravity:mcp stdio 注册(command/args,非 url)
+      const ad = antigravityDescriptor();
+      const acfg = join(tmp11, "mcp_config.json");
+      const amcp = ad.channels.find((c) => c.type === "mcp")!.mcpServers!;
+      amcp.file = acfg;
+      ad.detect.configFile = acfg;
+      const aApplied = await runEngine(ad, {
+        workDir: tmp11,
+        ledgerPath: join(tmp11, "a.json"),
+        mode: "apply",
+        probe: async () => ({ ok: true, detail: "stub" }),
+      });
+      expect(aApplied.txId).toBeTruthy();
+      const aWritten = JSON.parse(readFileSync(acfg, "utf-8"));
+      const server = aWritten.mcpServers[amcp.serverName];
+      expect(server.command).toBe("npx");
+      expect(server.args).toEqual(["-y", "tdai-connect", "mcp"]);
+      expect(server.url).toBeUndefined(); // stdio 不写 url
+      expect(aApplied.verify?.ok).toBe(true); // 审查 P2-2:verify 验形状非仅存在
+      rollback(aApplied.txId as string, { ledgerPath: join(tmp11, "a.json") });
+      expect(existsSync(acfg)).toBe(false);
+    } finally {
+      rmSync(tmp11, { recursive: true, force: true });
+    }
+  });
+
+  it("审查 P1: qwen 同配置二次 apply 不抛假冲突(plan 已 scanReused 时 apply 亦应跳过写)", async () => {
+    const tmp11b = mkdtempSync(join(tmpdir(), "tdai-t11-idem-"));
+    try {
+      const d = qwenCodeDescriptor();
+      const cfg = join(tmp11b, "q.json");
+      d.channels[0].write!.file = cfg;
+      d.detect.configFile = cfg;
+      const opts = {
+        workDir: tmp11b,
+        ledgerPath: join(tmp11b, "l.json"),
+        probe: async () => ({ ok: true, detail: "stub" }),
+      };
+      const first = await runEngine(d, { ...opts, mode: "apply" });
+      expect(first.txId).toBeTruthy();
+      // 二次 apply:数组 patch 深合并相等,不应抛 ConfigConflictError(P1)
+      const second = await runEngine(d, { ...opts, mode: "apply" });
+      expect(second.scanReused).toBe(true);
+      expect(second.changes).toEqual([]);
+    } finally {
+      rmSync(tmp11b, { recursive: true, force: true });
     }
   });
 });

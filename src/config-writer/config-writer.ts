@@ -65,6 +65,24 @@ type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+/**
+ * 结构相等(T11 P1 根因修):数组 patch 经 JSON 解析后是新引用,`existing === value` 恒 false,
+ * 导致受保护键二次 apply 抛假冲突。改为逐元素递归比较;标量严格相等。
+ */
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => valuesEqual(v, b[i]));
+  }
+  // 对象(含数组元素内的对象):键集与逐值比较
+  if (isObj(a) && isObj(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return ka.length === kb.length && ka.every((k) => k in b && valuesEqual(a[k], b[k]));
+  }
+  return false;
+}
+
 /** 点分路径下钻,缺失段创建空对象(在原对象上就地修改);撞标量=结构冲突。 */
 function resolveAnchor(root: Obj, anchor?: string, format = "json"): Obj {
   if (!anchor) return root;
@@ -111,7 +129,7 @@ function applyPatch(
         throw new ConfigConflictError(fullKey, existing, value);
       }
     } else if (existing !== undefined && !isObj(existing)) {
-      if (existing === value) continue; // 幂等:相等不重写,保持原键位置
+      if (valuesEqual(existing, value)) continue; // 幂等:结构相等不重写(数组按元素比,修 T11 P1 假冲突)
       if (isGuarded) throw new ConfigConflictError(fullKey, existing, value);
       target[key] = value; // 正常更新
     } else if (isObj(existing)) {
@@ -172,7 +190,7 @@ function applyPatchYaml(
       }
     } else {
       if (existing !== undefined && existing !== null && !isObj(existing)) {
-        if (existing === value) continue; // 幂等
+        if (valuesEqual(existing, value)) continue; // 幂等(数组按元素比较,与 JSON 路径一致)
         if (guarded.has(fullKey)) throw new ConfigConflictError(fullKey, existing, value);
       } else if (isObj(existing)) {
         throw new ConfigConflictError(fullKey, existing, value);

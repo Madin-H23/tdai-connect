@@ -247,3 +247,59 @@ channels:
     expect(applied.configFileFound).toBe(true);
   });
 });
+
+/** T11 随带 #24:引擎 mcpServers transport 声明——按声明写入对应键,缺省 url 向后兼容。 */
+describe("T11/#24 mcpServers transport 分派", () => {
+  const tpl = (file: string, transport?: string): string => `id: mcp-transport-harness
+detect:
+  configFile: ${file}
+channels:
+  - type: mcp
+    mcpServers:
+      file: ${file}
+      serverName: tdai-memory
+${transport ? `      transport: ${transport}` : ""}`;
+
+  const applyAndRead = async (transport: string | undefined, tag: string): Promise<Record<string, unknown>> => {
+    const file = join(dir, `mcp-${tag}.json`);
+    const d = loadDescriptor(tpl(file, transport));
+    expect(validateDescriptor(d)).toEqual([]);
+    await runEngine(d, {
+      workDir: dir,
+      ledgerPath: join(dir, `mcp-${tag}-state.json`),
+      probe: async () => ({ ok: true, detail: "stub" }),
+      mode: "apply",
+    });
+    const cfg = JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
+    return ((cfg.mcpServers as Record<string, unknown>)?.["tdai-memory"] ?? {}) as Record<string, unknown>;
+  };
+
+  it("transport=stdio → 写 command+args,不写 url", async () => {
+    const server = await applyAndRead("stdio", "stdio");
+    expect(server.command).toBe("npx");
+    expect(server.args).toEqual(["-y", "tdai-connect", "mcp"]);
+    expect(server.url).toBeUndefined();
+  });
+
+  it("transport=httpUrl → 写 httpUrl 键", async () => {
+    const server = await applyAndRead("httpUrl", "httpurl");
+    expect(server.httpUrl).toBeTruthy();
+    expect(server.url).toBeUndefined();
+  });
+
+  it("transport=sse → 写 url 键(旧式 SSE)", async () => {
+    const server = await applyAndRead("sse", "sse");
+    expect(server.url).toBeTruthy();
+    expect(server.httpUrl).toBeUndefined();
+  });
+
+  it("未声明 transport → 写 url 键(向后兼容 T05)", async () => {
+    const server = await applyAndRead(undefined, "default");
+    expect(server.url).toBeTruthy();
+  });
+
+  it("非法 transport → schema 拒绝", () => {
+    const d = loadDescriptor(tpl(join(dir, "mcp-bad.json"), "bogus"));
+    expect(validateDescriptor(d).some((e) => e.includes("transport"))).toBe(true);
+  });
+});

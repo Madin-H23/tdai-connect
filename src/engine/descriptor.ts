@@ -26,8 +26,18 @@ export interface ChannelSpec {
   write?: ChannelWrite;
   /** proxy 通道写入的键值模板(anchor 之下) */
   template?: Record<string, unknown>;
-  /** mcp 通道注册信息 */
-  mcpServers?: { file: string; serverName: string; url?: string };
+  /** mcp 通道注册信息(T11/#24:transport 声明决定写入键形态) */
+  mcpServers?: {
+    file: string;
+    serverName: string;
+    url?: string;
+    /** stdio=command+args / httpUrl=httpUrl / sse=url(旧式) / 缺省=url 向后兼容 */
+    transport?: "stdio" | "httpUrl" | "sse" | "url-legacy";
+    /** stdio:启动命令 */
+    command?: string;
+    /** stdio:启动参数 */
+    args?: string[];
+  };
 }
 
 export interface HarnessDescriptor {
@@ -53,6 +63,8 @@ const CHANNEL_TYPES = new Set(["proxy", "hook+mcp", "mcp", "guide"]);
 const FORMATS = new Set(["json", "yaml", "toml"]);
 /** 内置钩子白名单(T09 审查 P2-3:未知 hooks.apply 静默落标准合并=语义分歧) */
 const KNOWN_HOOKS = new Set(["dsh-patch-merge"]);
+/** mcp transport 白名单(T11/#24:未知值静默落旧 url 会语义分歧) */
+const MCP_TRANSPORTS = new Set(["stdio", "httpUrl", "sse", "url-legacy"]);
 
 export function loadDescriptor(yamlText: string): HarnessDescriptor {
   // 空/非对象 YAML 文档 → 空对象,交由 validateDescriptor 报缺字段(不裸崩,审查 P2-4)
@@ -96,6 +108,19 @@ export function validateDescriptor(d: HarnessDescriptor): string[] {
       }
       if (ch.mcpServers && !isAbsolute(ch.mcpServers.file)) {
         errors.push(`mcpServers.file 须为绝对路径: ${String(ch.mcpServers.file)}`);
+      }
+      // T11/#24:transport 非法值拒绝(未知值静默落 url 会语义分歧)
+      if (ch.mcpServers?.transport && !MCP_TRANSPORTS.has(ch.mcpServers.transport)) {
+        errors.push(
+          `mcpServers.transport 非法: ${String(ch.mcpServers.transport)}(允许 ${[...MCP_TRANSPORTS].join("/")})`,
+        );
+      }
+      // stdio:command 缺省由引擎兜底,但显式给的 args 必须是数组(否则写出畸形配置)
+      if (ch.mcpServers?.transport === "stdio" && ch.mcpServers.args !== undefined && !Array.isArray(ch.mcpServers.args)) {
+        errors.push("mcpServers.transport=stdio 时 args 须为数组");
+      }
+      if (ch.mcpServers?.command !== undefined && typeof ch.mcpServers.command !== "string") {
+        errors.push("mcpServers.command 须为字符串");
       }
     }
   }

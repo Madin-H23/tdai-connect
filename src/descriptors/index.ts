@@ -25,6 +25,8 @@ import { openclawDescriptor } from "./openclaw.js";
 import { codexDescriptor } from "./codex.js";
 import { dshDescriptor } from "./dsh.js";
 import { opencodeDescriptor, resolveOpencodeDescriptor } from "./opencode.js";
+import { qwenCodeDescriptor } from "./qwen-code.js";
+import { antigravityDescriptor } from "./antigravity.js";
 
 export const BUILT_IN_IDS = [
   "claude-code",
@@ -35,6 +37,8 @@ export const BUILT_IN_IDS = [
   "codex",
   "dsh",
   "opencode",
+  "qwen-code",
+  "antigravity-cli",
 ] as const;
 
 export type BuiltInId = (typeof BUILT_IN_IDS)[number];
@@ -47,6 +51,8 @@ const FACTORIES: Record<Exclude<BuiltInId, "opencode">, (instance?: string) => H
   openclaw: openclawDescriptor,
   codex: codexDescriptor,
   dsh: dshDescriptor,
+  "qwen-code": qwenCodeDescriptor,
+  "antigravity-cli": antigravityDescriptor,
 };
 
 /** 内置清单(每次调用返回新鲜对象,防调用方改动污染注册表)。opencode 用默认 2.0 模板展示。 */

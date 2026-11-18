@@ -228,9 +228,23 @@ export async function runEngine(
     keys = flattenKeys(patch, w.anchor ?? "");
   } else if (selected.type === "mcp" && selected.mcpServers) {
     const m = selected.mcpServers;
-    const patch = {
-      mcpServers: { [m.serverName]: { url: m.url ?? "http://127.0.0.1:8420/mcp" } },
-    };
+    // T11/#24:按 transport 声明写入对应键形态;缺省 url 保持 T05 向后兼容
+    const server: Record<string, unknown> = {};
+    switch (m.transport) {
+      case "stdio":
+        server.command = m.command ?? "npx";
+        server.args = m.args ?? ["-y", "tdai-connect", "mcp"];
+        break;
+      case "httpUrl":
+        server.httpUrl = m.url ?? "http://127.0.0.1:8420/mcp";
+        break;
+      case "sse":
+      case "url-legacy":
+      default:
+        server.url = m.url ?? "http://127.0.0.1:8420/mcp";
+        break;
+    }
+    const patch = { mcpServers: { [m.serverName]: server } };
     changes.push({ file: m.file, patch });
     keys = flattenKeys(patch, "");
   }
@@ -333,12 +347,24 @@ export async function runEngine(
       const registered = existsSync(firstChange.file)
         ? (JSON.parse(readFileSync(firstChange.file, "utf-8")) as Record<string, unknown>)
         : {};
-      const ok = Boolean(
-        (registered.mcpServers as Record<string, unknown> | undefined)?.[
-          selected.mcpServers.serverName
-        ],
-      );
-      verify = { ok, detail: ok ? "mcp 注册键存在" : "mcp 注册键缺失" };
+      const server = (registered.mcpServers as Record<string, unknown> | undefined)?.[
+        selected.mcpServers.serverName
+      ] as Record<string, unknown> | undefined;
+      // 审查 P2-2:按 transport 校验注册键形状(仅存在不等于可用)
+      const transport = selected.mcpServers.transport ?? "url";
+      const shapeOk =
+        !!server &&
+        (transport === "stdio"
+          ? typeof server.command === "string" && Array.isArray(server.args)
+          : transport === "httpUrl"
+            ? typeof server.httpUrl === "string"
+            : typeof server.url === "string");
+      verify = {
+        ok: shapeOk,
+        detail: shapeOk
+          ? `mcp 注册键存在且形状正确(transport=${transport})`
+          : `mcp 注册键缺失或形状不符(transport=${transport})`,
+      };
     }
   }
 
