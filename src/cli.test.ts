@@ -338,3 +338,49 @@ describe("T05b connect 运行时交互(CLI 层)", () => {
     expect(readFileSync(cfgPath, "utf-8")).toContain("my-relay.example.com");
   });
 });
+
+/** T10 CLI 接线:版本显式指定/非法值中文枚举;list 含 opencode。 */
+describe("T10 CLI opencode 版本分叉(--opencode-version)", () => {
+  it("GWT: connect opencode --opencode-version 1.x plan 输出 v1 锚点", async () => {
+    const out = captureStdout();
+    const code = await run(["connect", "opencode", "--opencode-version", "1.x"]);
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("provider.tencentdb-agent-memory");
+  });
+
+  it("GWT: connect opencode --opencode-version 2.0 plan 输出 v2 锚点", async () => {
+    const out = captureStdout();
+    const code = await run(["connect", "opencode", "--opencode-version", "2.0"]);
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("providers.tencentdb-agent-memory");
+  });
+
+  it("GWT: 非法版本值 → 非零退出+中文枚举(不静默接受)", async () => {
+    const err = captureStderr();
+    const code = await run(["connect", "opencode", "--opencode-version", "3.0"]);
+    expect(code).toBe(1);
+    expect(err.consoleErr.join("")).toMatch(/1\.x/);
+    expect(err.consoleErr.join("")).toMatch(/2\.0/);
+  });
+
+  it("GWT: list 输出含 opencode", async () => {
+    const out = captureStdout();
+    const code = await run(["list"]);
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("opencode");
+  });
+
+  it("审查 P3-4: --opencode-version 对非 opencode 内置 id → 中文报错(不静默吞)", async () => {
+    const err = captureStderr();
+    const code = await run(["connect", "codex", "--opencode-version", "1.x"]);
+    expect(code).toBe(1);
+    expect(err.consoleErr.join("")).toMatch(/仅对内置 opencode 生效/);
+  });
+
+  it("审查 P3-4: --opencode-version 与 --detect 同给 → 中文互斥", async () => {
+    const err = captureStderr();
+    const code = await run(["connect", "--detect", "--opencode-version", "1.x"]);
+    expect(code).toBe(1);
+    expect(err.consoleErr.join("")).toMatch(/互斥/);
+  });
+});

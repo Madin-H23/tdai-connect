@@ -4,6 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify, parse } from "yaml";
 import { listBuiltIn, getBuiltIn, BUILT_IN_IDS } from "./index.js";
+import {
+  opencodeDescriptor,
+  detectOpencodeVersion,
+  validateOpencodeConfig,
+  resolveOpencodeDescriptor,
+} from "./opencode.js";
 import { validateDescriptor, loadDescriptor } from "../engine/descriptor.js";
 import { runEngine } from "../engine/engine.js";
 
@@ -19,7 +25,7 @@ import { runEngine } from "../engine/engine.js";
  */
 
 describe("T07 内置描述文件注册表(index.ts)", () => {
-  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08/T09 追加后为七家)", () => {
+  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08/T09/T10 追加后为八家)", () => {
     expect([...BUILT_IN_IDS].sort()).toEqual([
       "claude-code",
       "codebuddy",
@@ -27,6 +33,7 @@ describe("T07 内置描述文件注册表(index.ts)", () => {
       "dsh",
       "hermes",
       "openclaw",
+      "opencode",
       "workbuddy",
     ]);
     expect(listBuiltIn().map((d) => d.id).sort()).toEqual([
@@ -36,13 +43,15 @@ describe("T07 内置描述文件注册表(index.ts)", () => {
       "dsh",
       "hermes",
       "openclaw",
+      "opencode",
       "workbuddy",
     ]);
   });
 
   it("GWT: 每家 loadDescriptor+validateDescriptor 零错误且写入目标为运行时绝对路径", () => {
     for (const id of BUILT_IN_IDS) {
-      const d = getBuiltIn(id);
+      // opencode 无版本时按设计抛「无法判定」;此用例只验 schema/路径,显式给默认版本
+      const d = getBuiltIn(id, { opencodeVersion: "2.0" });
       expect(validateDescriptor(d), `${id} schema 校验`).toEqual([]);
       for (const ch of d.channels) {
         if (ch.write) expect(isAbs(ch.write.file), `${id} write.file`).toBe(true);
@@ -599,3 +608,145 @@ function isAbs(p: string): boolean {
   // 跨平台绝对性:posix 形态两端皆真;win 盘符形态仅 win 真(内置路径运行时由 homedir 生成,两端皆真)
   return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("/") || p.startsWith("\\\\");
 }
+
+/** T10 opencode 双模板(issue #10):官方 adapters/opencode/ 双模板+validate.js 语义收编。 */
+describe("T10 opencode 双模板(版本分叉+validate.js 语义吸收)", () => {
+  it("GWT: 内置清单演进为八家(含 opencode)", () => {
+    const ids = [...BUILT_IN_IDS].sort();
+    expect(ids).toContain("opencode");
+    expect(ids).toHaveLength(8);
+    expect(listBuiltIn().map((d) => d.id)).toContain("opencode");
+  });
+
+  it("GWT: 1.x/2.0 fixture 各自写入正确形状(provider. vs providers.)", () => {
+    const v1 = opencodeDescriptor("1.x");
+    const v2 = opencodeDescriptor("2.0");
+    expect(validateDescriptor(v1), "v1 schema").toEqual([]);
+    expect(validateDescriptor(v2), "v2 schema").toEqual([]);
+    expect(v1.id).toBe("opencode");
+    expect(v2.id).toBe("opencode");
+    const c1 = v1.channels[0];
+    const c2 = v2.channels[0];
+    expect(c1.write?.anchor).toBe("provider.tencentdb-agent-memory");
+    expect(c2.write?.anchor).toBe("providers.tencentdb-agent-memory");
+    expect(c1.protocol).toBe("openai-chat");
+    expect(c2.protocol).toBe("openai-chat");
+    // v1: options.baseURL + npm;无 package/settings(官方 opencode.json)
+    const t1 = c1.template as Record<string, any>;
+    expect(t1.npm).toBe("@ai-sdk/openai-compatible");
+    expect(t1.options.baseURL).toMatch(/\/opencode\/default\/v1$/);
+    expect(t1).not.toHaveProperty("package");
+    expect(t1).not.toHaveProperty("settings");
+    // v2: package + settings.baseURL + env;无 npm/options(官方 opencode.v2.json)
+    const t2 = c2.template as Record<string, any>;
+    expect(t2.package).toBe("@opencode/ai/providers/openai-compatible");
+    expect(t2.settings.baseURL).toMatch(/\/opencode\/default\/v1$/);
+    expect(t2.env).toEqual(["TDAI_MEMORY_KEY"]);
+    expect(t2).not.toHaveProperty("npm");
+    expect(t2).not.toHaveProperty("options");
+    // 共同:base 带 /v1、路由 /opencode/、禁 /codebuddy/
+    for (const t of [t1, t2]) {
+      const base = t.options?.baseURL ?? t.settings?.baseURL;
+      expect(base).toContain("/opencode/");
+      expect(base).not.toContain("/codebuddy/");
+    }
+    // 审查 P3-3:逐键锁 headers/models(官方两模板落位不同:v1 在 options 内,v2 在 provider 顶层)
+    expect(t1.options.headers["x-tdai-service-id"]).toBe("default");
+    expect(t2.headers["x-tdai-service-id"]).toBe("default");
+    expect(t1.models).toHaveProperty("claude-sonnet-4-20250514");
+    expect(t2.models).toHaveProperty("claude-sonnet-4-20250514");
+  });
+
+  it("GWT: 版本无法判定明示两种选择(检测三态+resolve 中文报错)", () => {
+    expect(detectOpencodeVersion({})).toBe("unknown");
+    expect(detectOpencodeVersion({ provider: { "tencentdb-agent-memory": {} } })).toBe("1.x");
+    expect(detectOpencodeVersion({ providers: { "tencentdb-agent-memory": {} } })).toBe("2.0");
+    // 两者并存=无法判定(不擅自猜)——fixture 须两版都含目标 provider 键,
+    // 否则走的是「皆无」分支而非「并存」分支(审查 P2-1:避免默认值巧合通过)
+    expect(
+      detectOpencodeVersion({
+        provider: { "tencentdb-agent-memory": {} },
+        providers: { "tencentdb-agent-memory": {} },
+      }),
+    ).toBe("unknown");
+    const tmp10 = mkdtempSync(join(tmpdir(), "tdai-t10-ver-"));
+    try {
+      const missing = join(tmp10, "opencode.json");
+      for (const msg of [/1\.x/, /2\.0/, /--opencode-version/]) {
+        expect(() => resolveOpencodeDescriptor({ configPath: missing })).toThrow(msg);
+      }
+      // 审查 P2-2:配置损坏/空文件 → 视为无法判定,中文报错含两种选择(非裸崩)
+      for (const bad of ["{broken!!", ""]) {
+        writeFileSync(missing, bad, "utf-8");
+        for (const msg of [/无法判定 OpenCode 版本/, /1\.x/, /2\.0/]) {
+          expect(() => resolveOpencodeDescriptor({ configPath: missing })).toThrow(msg);
+        }
+      }
+      // 显式版本优先(即使配置不存在)
+      const forced = resolveOpencodeDescriptor({ configPath: missing, opencodeVersion: "1.x" });
+      expect(forced.channels[0].write?.anchor).toBe("provider.tencentdb-agent-memory");
+    } finally {
+      rmSync(tmp10, { recursive: true, force: true });
+    }
+  });
+
+  it("GWT: 吸收校验器对 2.0 模板断言通过(含 stream_options.include_usage 语义)", () => {
+    const t2 = opencodeDescriptor("2.0").channels[0].template as Record<string, any>;
+    const t1 = opencodeDescriptor("1.x").channels[0].template as Record<string, any>;
+    const cfg2 = { $schema: "https://opencode.ai/config.json", providers: { "tencentdb-agent-memory": t2 } };
+    const cfg1 = { $schema: "https://opencode.ai/config.json", provider: { "tencentdb-agent-memory": t1 } };
+    expect(validateOpencodeConfig(cfg2)).toEqual([]);
+    expect(validateOpencodeConfig(cfg1)).toEqual([]);
+    // 反例1: 路由误指 /codebuddy/ → 必报错(validate.js 核心守卫)
+    const badRoute = structuredClone(cfg2);
+    badRoute.providers["tencentdb-agent-memory"].settings.baseURL = "http://127.0.0.1:8096/codebuddy/default/v1";
+    expect(validateOpencodeConfig(badRoute).join(" ")).toMatch(/codebuddy/);
+    // 反例2: v2 缺 package → 报错含 include_usage 语义(2.0 CLI 流式带该字段,须 openai-compatible)
+    const badPkg = structuredClone(cfg2);
+    delete badPkg.providers["tencentdb-agent-memory"].package;
+    expect(validateOpencodeConfig(badPkg).join(" ")).toMatch(/include_usage/);
+    // 反例3: 无 provider 段 → 报错明示 provider/providers
+    expect(validateOpencodeConfig({}).join(" ")).toMatch(/provider/);
+    // 反例4: baseURL 缺 /v1 → 报错(官方路由 /opencode/<space>/v1)
+    const noV1 = structuredClone(cfg2);
+    noV1.providers["tencentdb-agent-memory"].settings.baseURL = "http://127.0.0.1:8096/opencode/default";
+    expect(validateOpencodeConfig(noV1).join(" ")).toMatch(/v1/);
+    // 审查 P3-2:畸形 v2(非对象)不得被合法 v1 掩盖静默通过(对齐官方 validate.js)
+    const badV2Type: Record<string, unknown> = structuredClone(cfg2);
+    (badV2Type.providers as Record<string, unknown>)["tencentdb-agent-memory"] = "oops";
+    expect(validateOpencodeConfig(badV2Type).join(" ")).toMatch(/对象|include_usage/);
+  });
+
+  it("fixture e2e: 1.x/2.0 各自 apply→verify(stub 捕获 URL)→rollback 逐字节", async () => {
+    const { rollback } = await import("../ledger/ledger.js");
+    const tmp10 = mkdtempSync(join(tmpdir(), "tdai-t10-e2e-"));
+    try {
+      for (const version of ["1.x", "2.0"] as const) {
+        const d = opencodeDescriptor(version);
+        const cfg = join(tmp10, `opencode-${version}.json`);
+        const ch = d.channels[0];
+        ch.write!.file = cfg;
+        d.detect.configFile = cfg;
+        const before = existsSync(cfg) ? readFileSync(cfg, "utf-8") : undefined;
+        let probed = "";
+        const applied = await runEngine(d, {
+          workDir: tmp10,
+          ledgerPath: join(tmp10, `l-${version}.json`),
+          mode: "apply",
+          probe: async (o) => { probed = o.baseUrl; return { ok: true, detail: "stub" }; },
+        });
+        expect(applied.txId, `${version} txId`).toBeTruthy();
+        const written = JSON.parse(readFileSync(cfg, "utf-8"));
+        expect(validateOpencodeConfig(written), `${version} 写入形状经校验器`).toEqual([]);
+        // verify 探到 opencode 专有 URL(含 /opencode/ 与 /v1),不退化探根
+        expect(probed, `${version} verify URL`).toContain("/opencode/");
+        expect(probed, `${version} verify URL v1`).toContain("/v1");
+        rollback(applied.txId as string, { ledgerPath: join(tmp10, `l-${version}.json`) });
+        if (before === undefined) expect(existsSync(cfg), `${version} 回滚删除新建`).toBe(false);
+        else expect(readFileSync(cfg, "utf-8"), `${version} 回滚逐字节`).toBe(before);
+      }
+    } finally {
+      rmSync(tmp10, { recursive: true, force: true });
+    }
+  });
+});

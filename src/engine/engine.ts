@@ -313,14 +313,19 @@ export async function runEngine(
         base_url?: string;
         config?: { baseURL?: string };
         env?: { ANTHROPIC_BASE_URL?: string };
+        options?: { baseURL?: string };
+        settings?: { baseURL?: string };
       };
-      // 提取顺序含 snake_case(T08 审查 P2-5)+嵌套 config.baseURL(T09 审查 P1-1:dsh patch 项)
+      // 提取顺序含 snake_case(T08 审查 P2-5)+嵌套 config.baseURL(T09 dsh patch 项)
+      // + opencode 专有 options.baseURL(1.x)/settings.baseURL(2.0)(T10,否则退化探根假 PASS)
       const baseUrl = String(
         patch.env?.ANTHROPIC_BASE_URL ??
           patch.baseURL ??
           patch.base_url ??
           patch.baseUrl ??
           patch.config?.baseURL ??
+          patch.options?.baseURL ??
+          patch.settings?.baseURL ??
           "http://127.0.0.1:8096",
       );
       verify = await probe({ baseUrl });
