@@ -97,8 +97,8 @@ describe("T01 CLI 骨架", () => {
     expect(out.join("")).toContain("connect");
   });
 
-  it("GWT(非默认输入): Given 尚未实装的四命令逐个运行 When 占位 Then 全部非零退出且报占位(T05b 后 connect/list 已实装)", async () => {
-    for (const c of ["adapt", "status", "doctor", "rollback"] as const) {
+  it("GWT(非默认输入): Given 尚未实装的三命令逐个运行 When 占位 Then 全部非零退出且报占位(T05b 后 connect/list、T26 后 rollback 已实装)", async () => {
+    for (const c of ["adapt", "status", "doctor"] as const) {
       const { consoleErr } = captureStderr();
       const code = await run([c]);
       expect(code, `命令 ${c} 应非零退出`).toBe(1);
@@ -382,5 +382,183 @@ describe("T10 CLI opencode 版本分叉(--opencode-version)", () => {
     const code = await run(["connect", "--detect", "--opencode-version", "1.x"]);
     expect(code).toBe(1);
     expect(err.consoleErr.join("")).toMatch(/互斥/);
+  });
+});
+
+/** T26 CLI rollback 命令接线(补票 #26):T03 账本回滚的用户可感知出口。 */
+describe("T26 rollback CLI 接线(issue #26)", () => {
+  let tmp: string;
+  let ledgerPath: string;
+
+  const setup = (): void => {
+    tmp = mkdtempSync(join(tmpdir(), "tdai-t26-rollback-"));
+    ledgerPath = join(tmp, "state.json");
+  };
+
+  afterEach(() => {
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("GWT: apply 事务 txId → rollback <txId> 逐字节还原+账本留 rolledBack 标记", async () => {
+    setup();
+    const { recordChange, readLedger } = await import("./ledger/ledger.js");
+    const file = join(tmp, "cfg.json");
+    const original = '{"model":"orig","中文":"值"}';
+    writeFileSync(file, original, "utf-8");
+    const tx = recordChange(file, '{"model":"new","中文":"改"}', {
+      ledgerPath,
+      tool: "T05-engine",
+      keys: ["model"],
+    });
+    const out = captureStdout();
+    const code = await run(["rollback", tx.txId, "--ledger", ledgerPath]);
+    expect(code).toBe(0);
+    expect(readFileSync(file, "utf-8")).toBe(original); // 逐字节还原
+    const state = readLedger({ ledgerPath });
+    expect(state.entries.find((e) => e.txId === tx.txId)?.rolledBack).toBe(true);
+    expect(out.join("")).toMatch(/已回滚/);
+  });
+
+  it("GWT: 重复回滚同 txId → 中文报错防重复(退出码 1)", async () => {
+    setup();
+    const { recordChange, rollback } = await import("./ledger/ledger.js");
+    const file = join(tmp, "cfg.json");
+    writeFileSync(file, "old", "utf-8");
+    const tx = recordChange(file, "new", { ledgerPath, tool: "T05-engine" });
+    rollback(tx.txId, { ledgerPath }); // 先回滚一次
+    const err = captureStderr();
+    const code = await run(["rollback", tx.txId, "--ledger", ledgerPath]);
+    expect(code).toBe(1);
+    expect(err.consoleErr.join("")).toMatch(/已回滚|重复/);
+  });
+
+  it("GWT: 账本损坏 → 中文报错拒绝执行(T03 语义透传)", async () => {
+    setup();
+    writeFileSync(ledgerPath, "{ corrupted!!", "utf-8");
+    const err = captureStderr();
+    const code = await run(["rollback", "any-tx", "--ledger", ledgerPath]);
+    expect(code).toBe(1);
+    expect(err.consoleErr.join("")).toMatch(/账本损坏|拒绝执行/);
+  });
+
+  it("GWT: 无参数 rollback → 列出账本事务清单(txId/时间/tool,标注已回滚)", async () => {
+    setup();
+    const { recordChange, rollback } = await import("./ledger/ledger.js");
+    const f1 = join(tmp, "a.json");
+    const f2 = join(tmp, "b.json");
+    writeFileSync(f1, "a0", "utf-8");
+    writeFileSync(f2, "b0", "utf-8");
+    const t1 = recordChange(f1, "a1", { ledgerPath, tool: "T05-engine", keys: ["k1"] });
+    const t2 = recordChange(f2, "b1", { ledgerPath, tool: "T12-hooks", keys: ["hooks"] });
+    rollback(t1.txId, { ledgerPath }); // 一笔已回滚
+    const out = captureStdout();
+    const code = await run(["rollback", "--ledger", ledgerPath]);
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toContain(t1.txId);
+    expect(text).toContain(t2.txId);
+    expect(text).toMatch(/已回滚/);
+    expect(text).toMatch(/T05-engine/);
+    expect(text).toMatch(/T12-hooks/);
+  });
+
+  it("未知 txId → 中文报错(退出码 1)", async () => {
+    setup();
+    const err = captureStderr();
+    const code = await run(["rollback", "no-such-tx", "--ledger", ledgerPath]);
+    expect(code).toBe(1);
+    expect(err.consoleErr.join("")).toMatch(/未知事务|不存在/);
+  });
+
+  // 审查闭环:漂移路径 CLI 透传(票面点名 T03 错误语义中文报错)
+  it("审查:文件被外部改动 → 漂移拒绝+中文报错+外部内容保留", async () => {
+    setup();
+    const { recordChange } = await import("./ledger/ledger.js");
+    const file = join(tmp, "cfg.json");
+    writeFileSync(file, "orig", "utf-8");
+    const tx = recordChange(file, "applied", { ledgerPath, tool: "T05-engine" });
+    writeFileSync(file, "external-edit", "utf-8"); // apply 后外部改动 → 漂移
+    const err = captureStderr();
+    const code = await run(["rollback", tx.txId, "--ledger", ledgerPath]);
+    expect(code).toBe(1);
+    expect(err.consoleErr.join("")).toMatch(/外部改动|漂移|afterHash/);
+    expect(readFileSync(file, "utf-8")).toBe("external-edit"); // 未被覆盖
+  });
+
+  // 审查闭环:默认账本路径(不传 --ledger)——与 connect 写入侧 <cwd>/.tdai-connect-ledger.json 一致
+  it("审查:不传 --ledger → 用 cwd 默认账本路径(沙箱 chdir)", async () => {
+    setup();
+    const { recordChange, readLedger } = await import("./ledger/ledger.js");
+    const cwd = process.cwd();
+    const defaultLedger = join(tmp, ".tdai-connect-ledger.json");
+    const file = join(tmp, "cfg.json");
+    try {
+      process.chdir(tmp);
+      writeFileSync(file, "orig", "utf-8");
+      const tx = recordChange(file, "new", {
+        ledgerPath: defaultLedger,
+        tool: "T05-engine",
+      });
+      const out = captureStdout();
+      const code = await run(["rollback", tx.txId]); // 不传 --ledger
+      expect(code).toBe(0);
+      expect(readFileSync(file, "utf-8")).toBe("orig");
+      expect(out.join("")).toMatch(/已回滚/);
+      expect(readLedger({ ledgerPath: defaultLedger }).entries.find((e) => e.txId === tx.txId)?.rolledBack).toBe(true);
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  // 审查闭环:同 txId 多 entry 聚合部分回滚态——CLI 不得误拒底层本应成功的回滚(P1)
+  it("审查:同 txId 多 entry 部分回滚态 → CLI 聚合回滚不误拒", async () => {
+    setup();
+    const { recordChange, readLedger } = await import("./ledger/ledger.js");
+    const f1 = join(tmp, "a.json");
+    const f2 = join(tmp, "b.json");
+    writeFileSync(f1, "a0", "utf-8");
+    writeFileSync(f2, "b0", "utf-8");
+    const tx = recordChange(f1, "a1", { ledgerPath, tool: "T12-hooks" });
+    recordChange(f2, "b1", { ledgerPath, tool: "T12-hooks", txId: tx.txId });
+    // 手工把首条标记 rolledBack(部分回滚态),次条 pending。
+    // 须保留 version:1 账本结构(readLedger 只返回 entries/corrupted,不含 version,直接写回会损坏)。
+    const state = readLedger({ ledgerPath });
+    state.entries.find((e) => e.file === f1)!.rolledBack = true;
+    const fs = await import("node:fs");
+    fs.writeFileSync(ledgerPath, JSON.stringify({ version: 1, entries: state.entries }), "utf-8");
+
+    const out = captureStdout();
+    const code = await run(["rollback", tx.txId, "--ledger", ledgerPath]);
+    expect(code).toBe(0); // 不被误拒
+    expect(readFileSync(f2, "utf-8")).toBe("b0"); // 次条仍被还原
+    expect(out.join("")).toContain(f1);
+    expect(out.join("")).toContain(f2); // 成功输出聚合全部文件
+  });
+
+  // 审查闭环:账本损坏文案不含"删除账本"误导(安全 P1)
+  it("审查:账本损坏提示不含删除账本建议", async () => {
+    setup();
+    writeFileSync(ledgerPath, "{ corrupted", "utf-8");
+    const err = captureStderr();
+    const code = await run(["rollback", "any", "--ledger", ledgerPath]);
+    expect(code).toBe(1);
+    const text = err.consoleErr.join("");
+    expect(text).not.toMatch(/删除账本重建/); // 旧误导短语(删账本=永久丧失历史回滚)
+    expect(text).toMatch(/请勿删除账本/); // 新安全指引
+  });
+
+  // 审查闭环:清单输出含 timestamp + keys(票面范围明确要求)
+  it("审查:清单输出含时间戳与 keys", async () => {
+    setup();
+    const { recordChange } = await import("./ledger/ledger.js");
+    const file = join(tmp, "cfg.json");
+    writeFileSync(file, "orig", "utf-8");
+    recordChange(file, "new", { ledgerPath, tool: "T12-hooks", keys: ["model", "hooks"] });
+    const out = captureStdout();
+    const code = await run(["rollback", "--ledger", ledgerPath]);
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toMatch(/\d{4}-\d{2}-\d{2}T/); // ISO 时间戳
+    expect(text).toMatch(/keys=model,hooks/);
   });
 });

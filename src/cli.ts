@@ -15,6 +15,7 @@ import {
 import { loadDescriptor, validateDescriptor } from "./engine/descriptor.js";
 import { runEngine } from "./engine/engine.js";
 import { getBuiltIn, listBuiltIn } from "./descriptors/index.js";
+import { rollback as ledgerRollback, readLedger, LedgerCorruptedError } from "./ledger/ledger.js";
 
 /**
  * T01 CLI 骨架 + T05b connect 运行时接线(issue #23)。
@@ -231,6 +232,43 @@ async function runConnect(args: {
   }
 }
 
+/** T26 CLI rollback 接线(补票 #26):账本回滚的用户可感知出口。 */
+function runRollback(args: { txId?: string; ledger?: string }): void {
+  const ledgerPath = args.ledger ? resolve(args.ledger) : resolve(".tdai-connect-ledger.json");
+  const state = readLedger({ ledgerPath });
+  if (state.corrupted) {
+    throw new LedgerCorruptedError("读取到损坏账本");
+  }
+
+  if (!args.txId) {
+    // 无参数:列出账本事务清单(txId/时间/tool/keys),标注已回滚(票面 GWT)
+    const entries = state.entries;
+    if (entries.length === 0) {
+      console.log("账本暂无事务记录。");
+      return;
+    }
+    console.log(`账本事务(${ledgerPath})——共 ${entries.length} 笔:`);
+    for (const e of entries.slice().reverse()) {
+      const mark = e.rolledBack ? " [已回滚]" : "";
+      const keys = e.keys?.length ? ` keys=${e.keys.join(",")}` : "";
+      console.log(
+        `  ${e.txId} | ${e.timestamp} | ${e.tool}${keys} | ${e.file}${mark}`,
+      );
+    }
+    return;
+  }
+
+  // 有 txId:直接交给 T03 账本回滚(未知/已回滚/损坏/漂移的中文文案由底层统一给出)。
+  // 不在此处用 find 预判 rolledBack——T03 rollback 按 txId 聚合(filter pending 条目),
+  // 首条已回滚但同事务其余条目 pending 时,预判会误拒合法回滚(审查 P1)。
+  const files = state.entries
+    .filter((e) => e.txId === args.txId)
+    .map((e) => e.file);
+  ledgerRollback(args.txId, { ledgerPath });
+  const shown = [...new Set(files)].join(", ");
+  console.log(`已回滚 ${shown || "(未知文件)"} (txId ${args.txId})`);
+}
+
 export function buildProgram(): Command {
   const program = new Command();
   program
@@ -288,10 +326,11 @@ export function buildProgram(): Command {
 
   program
     .command("rollback")
-    .description("按事务账本回滚某笔配置变更")
+    .description("按事务账本回滚某笔配置变更(无参数则列出事务清单)")
     .argument("[txId]", "事务 id")
-    .action(() => {
-      throw placeholderError("rollback");
+    .option("--ledger <path>", "账本文件路径(默认 <cwd>/.tdai-connect-ledger.json)")
+    .action((txId: string | undefined, opts: { ledger?: string }) => {
+      runRollback({ txId, ledger: opts.ledger });
     });
 
   program
