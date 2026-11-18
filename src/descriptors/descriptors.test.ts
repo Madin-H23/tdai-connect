@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stringify } from "yaml";
+import { stringify, parse } from "yaml";
 import { listBuiltIn, getBuiltIn, BUILT_IN_IDS } from "./index.js";
 import { validateDescriptor, loadDescriptor } from "../engine/descriptor.js";
 import { runEngine } from "../engine/engine.js";
@@ -19,10 +19,12 @@ import { runEngine } from "../engine/engine.js";
  */
 
 describe("T07 内置描述文件注册表(index.ts)", () => {
-  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08 追加 hermes/openclaw 后为五家)", () => {
+  it("GWT: 内置清单含 claude-code/codebuddy/workbuddy 三家(T08/T09 追加后为七家)", () => {
     expect([...BUILT_IN_IDS].sort()).toEqual([
       "claude-code",
       "codebuddy",
+      "codex",
+      "dsh",
       "hermes",
       "openclaw",
       "workbuddy",
@@ -30,6 +32,8 @@ describe("T07 内置描述文件注册表(index.ts)", () => {
     expect(listBuiltIn().map((d) => d.id).sort()).toEqual([
       "claude-code",
       "codebuddy",
+      "codex",
+      "dsh",
       "hermes",
       "openclaw",
       "workbuddy",
@@ -424,6 +428,172 @@ describe("T08 header 预选双家(issue #8,hermes/openclaw)", () => {
     }
   });
 });
+
+describe("T09 格式保真双家(issue #9,codex/dsh)", () => {
+  let tmp = "";
+  beforeAll(() => {
+    tmp = mkdtempSync(join(tmpdir(), "tdai-t09-"));
+  });
+  afterAll(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("codex 形态(官方文档实证): format=toml+锚点 model_providers.team-proxy+wire_api=responses+base_url 不带 /v1", () => {
+    const d = getBuiltIn("codex");
+    expect(validateDescriptor(d)).toEqual([]);
+    const ch = d.channels[0] as {
+      write?: { format: string; anchor?: string };
+      template?: Record<string, unknown>;
+    };
+    expect(ch.write?.format).toBe("toml");
+    expect(ch.write?.anchor).toBe("model_providers.team-proxy");
+    const tpl = ch.template ?? {};
+    expect(tpl.wire_api).toBe("responses"); // 必填:OpenAI Responses API 协议
+    expect(String(tpl.base_url)).not.toContain("/v1"); // /v1 双陷阱:统一惯例不带
+    expect(String(tpl.base_url)).toContain("/codex/");
+  });
+
+  it("票面 GWT: codex 明文凭据三件套(无 env 机制→明文+权限提示+得失明示)", () => {
+    const note = getBuiltIn("codex").credentialNote ?? "";
+    expect(note).toContain("明文"); // 官方形态 experimental_bearer_token 即明文
+    expect(note).toContain("权限");
+    expect(note).toContain("不写入"); // CLI 不持有凭据
+    // 模板不含凭据值(占位符形态也不进——hardNotes 提示必填)
+    const codexCh = getBuiltIn("codex").channels[0] as { template?: Record<string, unknown> } | undefined;
+    const json = JSON.stringify(codexCh?.template ?? {});
+    expect(json).not.toMatch(/sk-mem-[A-Za-z0-9]{8,}/);
+  });
+
+  it("dsh 形态(官方文档实证): baseURL 不带 /v1(adapter 内部拼 /v1/messages)+hardNotes 含 chmod 硬要求", () => {
+    const d = getBuiltIn("dsh");
+    expect(validateDescriptor(d)).toEqual([]);
+    const ch = d.channels[0] as {
+      write?: { format: string; template?: Record<string, unknown> };
+      template?: Record<string, unknown>;
+    };
+    expect(ch.write?.format).toBe("yaml");
+    const tpl = ch.template ?? {};
+    expect(String(tpl.baseURL)).not.toContain("/v1"); // 票面 GWT:client 硬编码拼接
+    const notes = (d.hardNotes ?? []).join("|");
+    expect(notes).toContain("chmod");
+    expect(notes).toContain("600");
+    expect(notes).toContain("双文件");
+  });
+
+  it("票面 GWT: dsh v0.1 旧 shape fixture When detect Then 报错明示作废且不写入", async () => {
+    const d = getBuiltIn("dsh");
+    const cfg = join(tmp, "cordis.patch.yml");
+    const ch = d.channels[0] as { write?: { file: string } };
+    ch.write!.file = cfg;
+    d.detect.configFile = cfg;
+    // v0.1 旧配置(~/.dsh/settings.yaml)存在 → 拒绝写入
+    const legacy = join(tmp, "settings.yaml");
+    writeFileSync(legacy, "plugin:\n  old: v0.1\n", "utf-8");
+    (d.detect as { veto?: unknown }).veto = { file: legacy, message: "检测到 dsh v0.1 旧配置,已作废" };
+    await expect(
+      runEngine(d, { workDir: tmp, ledgerPath: join(tmp, "l.json"), mode: "plan" }),
+    ).rejects.toThrow(/v0.1|作废/);
+    expect(existsSyncSafe(cfg)).toBe(false); // 未写入
+  });
+
+  it("dsh hooks: cordis.patch.yml 顶层数组→按 id 替换/追加且保留其他 patch 项(hooks.dsh-patch-merge)", async () => {
+    const d = getBuiltIn("dsh");
+    const cfg = join(tmp, "patch-merge.yml");
+    const ch = d.channels[0] as {
+      write?: { file: string; template?: Record<string, unknown> };
+      template?: Record<string, unknown>;
+    };
+    ch.write!.file = cfg;
+    d.detect.configFile = cfg;
+    // 审查 P2-7:隔离内置 veto(真机存在 ~/.dsh/settings.yaml 时用例不因环境挂)
+    (d.detect as { veto?: unknown }).veto = { file: join(tmp, "no-such-legacy.yaml"), message: "x" };
+    // 既有:其他 patch 项 + 无 llm-deepseek → apply 后追加且其他项保留
+    writeFileSync(
+      cfg,
+      stringify([{ id: "other-patch", name: "@x/other" }]),
+      "utf-8",
+    );
+    await runEngine(d, { workDir: tmp, ledgerPath: join(tmp, "l1.json"), mode: "apply" });
+    const after = (parse(readFileSync(cfg, "utf-8")) as unknown[]) as Array<{ id: string; config?: Record<string, unknown> }>;
+    expect(after.some((p) => p.id === "other-patch")).toBe(true); // 其他 patch 项保留
+    const mine = after.find((p) => p.id === "llm-deepseek");
+    expect(mine, "追加 llm-deepseek").toBeTruthy();
+    expect(String(mine?.config?.baseURL)).not.toContain("/v1");
+    // 再跑:替换既有项(不重复追加)
+    await runEngine(d, { workDir: tmp, ledgerPath: join(tmp, "l2.json"), mode: "apply" });
+    const after2 = (parse(readFileSync(cfg, "utf-8")) as unknown[]) as Array<{ id: string }>;
+    expect(after2.filter((p) => p.id === "llm-deepseek").length).toBe(1);
+  });
+
+  it("审查 P0 回归: 首次接入(目标文件不存在)→ codex/dsh apply 正常新建不报损坏", async () => {
+    const tmp4 = mkdtempSync(join(tmpdir(), "tdai-t09-fresh-"));
+    try {
+      const { rollback } = await import("../ledger/ledger.js");
+      for (const id of ["codex", "dsh"] as const) {
+        const d = getBuiltIn(id);
+        const cfg = join(tmp4, `${id}-fresh${id === "codex" ? ".toml" : ".yml"}`);
+        const ch = d.channels[0] as { write?: { file: string; format?: string } };
+        ch.write!.file = cfg;
+        d.detect.configFile = cfg;
+        // 审查 P2-7:隔离内置 veto
+        (d.detect as { veto?: unknown }).veto = { file: join(tmp4, "no-legacy.yaml"), message: "x" };
+        const before = existsSync(cfg);
+        void before;
+        const applied = await runEngine(d, {
+          workDir: tmp4,
+          ledgerPath: join(tmp4, `${id}-l.json`),
+          mode: "apply",
+          probe: async () => ({ ok: true, detail: "stub" }),
+        });
+        expect(applied.txId, `${id} 首次 apply`).toBeTruthy();
+        expect(readFileSync(cfg, "utf-8").length, `${id} 文件已生成`).toBeGreaterThan(0);
+        // rollback 逐字节还原(新建文件回滚=删除)
+        rollback(applied.txId as string, { ledgerPath: join(tmp4, `${id}-l.json`) });
+        expect(existsSync(cfg), `${id} 首次回滚=文件删除`).toBe(false);
+      }
+    } finally {
+      rmSync(tmp4, { recursive: true, force: true });
+    }
+  });
+
+  it("codex TOML fixture: 幂等+损坏 toml 中文报错", async () => {
+    const d = getBuiltIn("codex");
+    const cfg = join(tmp, "config.toml");
+    const ch = d.channels[0] as {
+      write?: { file: string; anchor?: string; template?: Record<string, unknown> };
+      template?: Record<string, unknown>;
+    };
+    ch.write!.file = cfg;
+    d.detect.configFile = cfg;
+    // 幂等:写入模板等价 TOML(顶层 model_provider + 锚内段)
+    const tpl = ch.template ?? {};
+    const anchor = ch.write!.anchor ?? "";
+    writeFileSync(
+      cfg,
+      `model_provider = "team-proxy"\n\n[${anchor}]\n` +
+        Object.entries(tpl)
+          .map(([k, v]) => `${k} = ${JSON.stringify(v)}`)
+          .join("\n") +
+        "\n",
+      "utf-8",
+    );
+    const r = await runEngine(d, { workDir: tmp, ledgerPath: join(tmp, "l.json"), mode: "plan" });
+    expect(r.scanReused).toBe(true);
+    // 损坏 toml → 中文报错
+    writeFileSync(cfg, "[broken\ntoml===", "utf-8");
+    await expect(
+      runEngine(d, { workDir: tmp, ledgerPath: join(tmp, "l2.json"), mode: "plan" }),
+    ).rejects.toThrow(/解析失败.*底层:/s);
+  });
+});
+
+function existsSyncSafe(p: string): boolean {
+  try {
+    return existsSync(p);
+  } catch {
+    return false;
+  }
+}
 
 function isAbs(p: string): boolean {
   // 跨平台绝对性:posix 形态两端皆真;win 盘符形态仅 win 真(内置路径运行时由 homedir 生成,两端皆真)

@@ -181,22 +181,22 @@ channels:
     ).rejects.toThrow(/所有通道均不可执行/);
   });
 
-  it("P1-2: format 非 json → validateDescriptor 拒绝(M1 契约,其余格式立票)", () => {
+  it("P1-2: format 不在支持集 → validateDescriptor 拒绝(M1 契约立票,T08 兑现 yaml、T09 兑现 toml;样本更新为 ini)", () => {
     const desc = `
-id: toml-harness
+id: ini-harness
 detect:
-  configFile: ${dir}/x.toml
+  configFile: ${dir}/x.ini
 channels:
   - type: proxy
     write:
-      file: ${dir}/x.toml
-      format: toml
+      file: ${dir}/x.ini
+      format: ini
     template:
       a: 1
 `;
     const d = loadDescriptor(desc);
     const errors = validateDescriptor(d);
-    expect(errors.some((e) => e.includes("仅支持 json"))).toBe(true);
+    expect(errors.some((e) => e.includes("仅支持 json/yaml/toml"))).toBe(true);
   });
 
   it("P1-3: write.file 非绝对路径 → validateDescriptor 拒绝", () => {
