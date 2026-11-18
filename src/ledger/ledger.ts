@@ -55,7 +55,9 @@ export interface TxResult {
 
 export class LedgerCorruptedError extends Error {
   constructor(detail: string) {
-    super(`账本损坏: ${detail}(拒绝执行,防止覆盖历史;请人工修复或删除账本重建)`);
+    // 审查 P1:不诱导"删除账本重建"——账本是历史 backupPath/afterHash 索引,
+    // 删除后备份虽在但无索引,历史变更永久无法回滚。改为先备份再修复的中文指引。
+    super(`账本损坏: ${detail}(拒绝执行,防止覆盖历史;请勿删除账本,建议先备份账本文件后人工修复 JSON,或联系支持)`);
     this.name = "LedgerCorruptedError";
   }
 }
@@ -124,8 +126,9 @@ function readLedgerRaw(ledgerPath: string): {
   let raw: string;
   try {
     raw = readFileSync(ledgerPath, "utf-8");
-  } catch (e) {
-    throw new LedgerCorruptedError(e instanceof Error ? e.message : String(e));
+  } catch {
+    // 审查 P2:英文系统错(EISDIR/EACCES)不穿透中文出口——固定中文描述,底层细节不外显
+    throw new LedgerCorruptedError("账本文件不可读(可能是路径指向目录或权限不足)");
   }
   try {
     const obj = JSON.parse(raw) as LedgerFile;
