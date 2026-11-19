@@ -18,6 +18,8 @@ import { getBuiltIn, listBuiltIn } from "./descriptors/index.js";
 import { rollback as ledgerRollback, readLedger, LedgerCorruptedError } from "./ledger/ledger.js";
 import { initRecon, analyzeRecon, type ReconFixture, type ReconMeta } from "./adapt/recon.js";
 import { generateScaffold, DEFAULT_ANCHOR, type ScaffoldSnapshot, type ScaffoldOptions } from "./adapt/scaffold.js";
+import { generateChecklist, renderChecklist, type ChecklistCapabilities } from "./adapt/checklist.js";
+import { verifyGolden } from "./adapt/verify.js";
 
 /**
  * T01 CLI 骨架 + T05b connect 运行时接线(issue #23)。
@@ -314,12 +316,8 @@ function runRollback(args: { txId?: string; ledger?: string }): void {
  * 沙箱纪律:root/fixtures 全部由 flag 注入,默认落 cwd 下的上游仓库结构,测试/生产都可隔离。
  * 判断类维度(session header/首帧真输入/options)按内核 needsConfirm 原样标注候选,不替用户拍板。
  */
-const ADAPT_USAGE = "adapt 用法: adapt init <client> [--root <dir>] | adapt recon <client> --fixtures <file> [--root <dir>] | adapt scaffold <client> --out <dir> [--root <dir>] [--anchor-commit <sha>]";
+const ADAPT_USAGE = "adapt 用法: adapt init <client> [--root <dir>] | adapt recon <client> --fixtures <file> [--root <dir>] | adapt scaffold <client> --out <dir> [--root <dir>] [--anchor-commit <sha>] | adapt checklist <client> [--session-form <f>] [--session-header <name>] [--aux-known] | adapt verify <client> [--root <dir>]";
 
-/**
- * 生成标准 unified diff(最小 hunk + 3 行上下文),供 git apply 在锚点工作树上复核(GWT②)。
- * 全文件替换形态 git apply 会拒收,故只替换 before/after 的真实差异段。
- */
 /**
  * 生成标准 unified diff(最小 hunk + 3 行上下文),供 git apply 在锚点工作树上复核(GWT②)。
  *
@@ -419,15 +417,72 @@ function runAdapt(args: {
   displayName?: string;
   sessionForm?: string;
   sessionHeader?: string;
+  auxKnown?: boolean;
 }): void {
   const { subcommand, client } = args;
   const root = resolve(args.root ?? ".");
 
-  if (!subcommand) throw new Error(`adapt 缺少子命令(init/recon/scaffold)。${ADAPT_USAGE}`);
-  if (subcommand !== "init" && subcommand !== "recon" && subcommand !== "scaffold") {
-    throw new Error(`未知 adapt 子命令「${subcommand}」(当前支持 init/recon/scaffold)。${ADAPT_USAGE}`);
+  if (!subcommand) throw new Error(`adapt 缺少子命令(init/recon/scaffold/checklist/verify)。${ADAPT_USAGE}`);
+  if (!["init", "recon", "scaffold", "checklist", "verify"].includes(subcommand)) {
+    throw new Error(`未知 adapt 子命令「${subcommand}」(当前支持 init/recon/scaffold/checklist/verify)。${ADAPT_USAGE}`);
   }
   if (!client) throw new Error(`adapt ${subcommand} 缺少客户端名。${ADAPT_USAGE}`);
+
+  // checklist:按客户端能力生成 20 步 e2e 清单(判断类 aux 提醒不替用户拍板)
+  if (subcommand === "checklist") {
+    if (!args.sessionForm || !["header-only", "headless", "form"].includes(args.sessionForm)) {
+      throw new Error(`--session-form 非法或缺失:${args.sessionForm ?? "(空)"}(须 header-only|headless|form)${ADAPT_USAGE}`);
+    }
+    if (args.sessionHeader !== undefined && !/^[A-Za-z0-9-]+$/.test(args.sessionHeader)) {
+      throw new Error(`--session-header 非法:${args.sessionHeader}(须合法 HTTP header token)`);
+    }
+    const caps: ChecklistCapabilities = {
+      sessionForm: args.sessionForm as ChecklistCapabilities["sessionForm"],
+      hasSessionHeader: !!args.sessionHeader,
+      sessionHeaderName: args.sessionHeader || undefined,
+      auxKnown: args.auxKnown === true,
+    };
+    const result = generateChecklist(client as string, caps);
+    console.log(renderChecklist(result).trimEnd());
+    return;
+  }
+
+  // verify:对照 dsh golden 校验锚点快照 + 清单结构(双覆盖,fail-closed)
+  if (subcommand === "verify") {
+    if (existsSync(root) && !statSync(root).isDirectory()) {
+      throw new Error(`锚点源码根目录被非目录占用:${root}(--root 须指向目录)`);
+    }
+    // 只读锚点 7 落点快照(复用 scaffold 的真实路径清单),缺必读落点报错
+    const snapshot = {} as ScaffoldSnapshot;
+    for (const [key, rel] of Object.entries(SCAFFOLD_SOURCES) as [keyof ScaffoldSnapshot, string][]) {
+      const abs = join(root, rel);
+      if (!existsSync(abs)) {
+        if (SCAFFOLD_REQUIRED.includes(key)) throw new Error(`锚点源码缺失:${abs}(--root 须指向含上游 7 落点的源码树)`);
+        continue;
+      }
+      snapshot[key] = readFileSync(abs, "utf-8");
+    }
+    // 可选:按当前 flag 生成清单一起做结构校验;未给 session-form 则只校验 golden 痕迹
+    let checklist;
+    if (args.sessionForm && ["header-only", "headless", "form"].includes(args.sessionForm)) {
+      checklist = generateChecklist(client as string, {
+        sessionForm: args.sessionForm as ChecklistCapabilities["sessionForm"],
+        hasSessionHeader: !!args.sessionHeader,
+        sessionHeaderName: args.sessionHeader || undefined,
+        auxKnown: args.auxKnown === true,
+      });
+    }
+    const report = verifyGolden(snapshot, client as string, checklist);
+    console.log(`adapt verify(${client}) golden 校验:${report.ok ? "PASS" : "FAIL"}`);
+    for (const c of report.checks) {
+      console.log(`  [${c.ok ? "✓" : "✗"}] ${c.kind}: ${c.name}${c.ok ? "" : ` — ${c.detail ?? ""}`}`);
+    }
+    if (!report.ok) {
+      // run() 统一出口靠异常决定返回码(不读 process.exitCode)——FAIL 抛中文错让 exit=1(不假绿)
+      throw new Error(`adapt verify(${client}) golden 校验未通过:\n${report.failures.map((f) => `  - ${f}`).join("\n")}`);
+    }
+    return;
+  }
 
   if (subcommand === "init") {
     // 审查 P2(OCR):root 是普通文件时内核 mkdirSync 撞 ENOTDIR 吐英文栈——前置中文闸守住
@@ -640,8 +695,8 @@ export function buildProgram(): Command {
 
   program
     .command("adapt")
-    .description("为未支持的 harness 生成 Proxy 侧适配骨架(init/recon/scaffold 已实装;checklist/verify 后续票)")
-    .argument("[subcommand]", "adapt 子命令(init|recon|scaffold)")
+    .description("为未支持的 harness 生成 Proxy 侧适配骨架(init/recon/scaffold/checklist/verify 已实装)")
+    .argument("[subcommand]", "adapt 子命令(init|recon|scaffold|checklist|verify)")
     .argument("[client]", "客户端名")
     .option("--root <dir>", "锚点源码根目录(默认 cwd;测试/沙箱注入)")
     .option("--fixtures <file>", "recon 抓包样本 JSON 路径")
@@ -650,15 +705,17 @@ export function buildProgram(): Command {
     .option("--protocol <p>", "scaffold: 协议(openai-chat|openai-responses|anthropic)")
     .option("--display-name <name>", "scaffold: 客户端显示名")
     .option("--session-form <f>", "scaffold: 会话形态(header-only|headless|form,判断类须人工确认)")
-    .option("--session-header <name>", "scaffold: 客户端专属 session header 名(空=无)")
+    .option("--session-header <name>", "scaffold/checklist: 客户端专属 session header 名(空=无)")
+    .option("--aux-known", "checklist/verify: aux 能力已由 recon 判定(缺省=false→附 aux 判据提醒)")
     .action((subcommand: string | undefined, client: string | undefined, opts: {
       root?: string; fixtures?: string; out?: string; anchorCommit?: string;
       protocol?: string; displayName?: string; sessionForm?: string; sessionHeader?: string;
+      auxKnown?: boolean;
     }) => {
       runAdapt({
         subcommand, client, root: opts.root, fixtures: opts.fixtures, out: opts.out,
         anchorCommit: opts.anchorCommit, protocol: opts.protocol, displayName: opts.displayName,
-        sessionForm: opts.sessionForm, sessionHeader: opts.sessionHeader,
+        sessionForm: opts.sessionForm, sessionHeader: opts.sessionHeader, auxKnown: opts.auxKnown,
       });
     });
 

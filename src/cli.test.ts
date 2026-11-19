@@ -1164,3 +1164,114 @@ describe("T14 adapt scaffold CLI 接线(issue #14)", () => {
     expect(consoleErr.join("")).not.toMatch(/ENOTDIR|not a directory/);
   });
 });
+
+/**
+ * T15 adapt checklist+verify CLI 接线(issue #15):用户可达出口。
+ * 沙箱纪律:verify 的 --root 假锚点树全在 tmp,严禁碰真实上游 v3-wt。
+ * 逐行断言用 captureStdout 的逐调用 logLines(不用 join 抹边界,T13 教训)。
+ */
+describe("T15 adapt checklist+verify CLI 接线(issue #15)", () => {
+  let root: string;
+
+  const setup = (): void => {
+    root = mkdtempSync(join(tmpdir(), "tdai-t15-anchor-"));
+    const files: Record<string, string> = {
+      "MemoryProxy/src/agent-adapters/types.ts": `export type AgentKind =\n  | "claude-code" | "dsh" | "opencode"\n  | "unknown";`,
+      "MemoryProxy/src/agent-adapters/index.ts": `import { dshAdapter } from "./dsh.js";\nimport { defaultAdapter } from "./default.js";\nswitch (x) {\n  case "dsh": return dshAdapter;\n  default: return defaultAdapter;\n}`,
+      "MemoryProxy/src/pipeline/strategies/agent/index.ts": `import { dshStrategy } from "./dsh.js";\nswitch (x) {\n  case "dsh": return dshStrategy;\n  default: return defaultStrategy;\n}`,
+      "MemoryProxy/src/credit-reporter.ts": `if (/^(claude-code|cursor|dsh|opencode|pi)$/i.test(agent)) {`,
+      "MemoryProxy/src/supported-agents.ts": `export const DEFAULT_SUPPORTED_AGENTS = [\n  { agent_source: "dsh", protocol: "openai-chat", display_name: "DeepSeek" },\n];`,
+      "MemoryCore/tdai-gateway.standalone.yaml": `upstream:\n  supportedAgents:\n    - agent_source: dsh\n      protocol: openai-chat\n      display_name: DeepSeek`,
+      "MemoryProxy/src/session/session-key.ts": `const sid =\n  c.req.header("x-deepseek-harness-session-id") ??\n  c.req.header("x-chat-id");`,
+      "MemoryProxy/src/session/preset.ts": `export const HEADER_ONLY_AGENTS: ReadonlySet<string> = new Set([\n  "hermes", "openclaw", "pi",\n]);`,
+      "MemoryProxy/src/pipeline/runners/openai-chat.ts": `const _dshHeadless = agentSource === "dsh" && (() => {\n  return true;\n})();`,
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(root, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, "utf-8");
+    }
+  };
+  afterEach(() => { if (root) rmSync(root, { recursive: true, force: true }); root = ""; });
+
+  it("GWT: adapt checklist <client> → 打印 20 步 + 阶段分组(auxKnown=false 含 aux 提醒)", async () => {
+    setup();
+    const out = captureStdout();
+    const code = await run(["adapt", "checklist", "alt-harness", "--session-form", "form", "--session-header", "x-alt"]);
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toContain("alt-harness");
+    expect(text).toContain("20 步");
+    expect(text).toMatch(/\[2\.1\]/);
+    expect(text).toMatch(/\[2\.6\]/);
+    expect(text).toContain("aux 判据提醒"); // 缺省 auxKnown=false → 附提醒
+  });
+
+  it("checklist: --session-form headless → form 组标 N/A;--aux-known → 无 aux 提醒", async () => {
+    setup();
+    const out = captureStdout();
+    const code = await run(["adapt", "checklist", "some-client", "--session-form", "headless", "--aux-known"]);
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toMatch(/2\.3[\s\S]*N\/A/); // form 组 N/A
+    expect(text).not.toContain("aux 判据提醒"); // auxKnown=true → 无提醒
+  });
+
+  it("GWT②: adapt verify dsh --root 真实锚点 → golden PASS", async () => {
+    setup();
+    const out = captureStdout();
+    const code = await run(["adapt", "verify", "dsh", "--root", root, "--session-form", "form"]);
+    expect(code, out.join("")).toBe(0);
+    const text = out.join("");
+    expect(text).toContain("golden 校验:PASS");
+    expect(text).toMatch(/golden:/);
+    expect(text).toMatch(/structure:/);
+  });
+
+  it("verify: 锚点树缺 dsh golden → FAIL + 中文失败(exit 1,不假绿)", async () => {
+    setup();
+    writeFileSync(join(root, "MemoryProxy/src/agent-adapters/types.ts"), `export type AgentKind = | "claude-code" | "unknown";`, "utf-8");
+    const out = captureStdout();
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "verify", "dsh", "--root", root]);
+    expect(code).toBe(1);
+    expect(out.join("") + consoleErr.join("")).toMatch(/FAIL|失败|缺 dsh|golden/);
+  });
+
+  it("checklist: 非法 --session-form / --session-header → 中文错", async () => {
+    setup();
+    for (const args of [["--session-form", "bogus"], ["--session-form", "form", "--session-header", "bad header"]]) {
+      const { consoleErr } = captureStderr();
+      const code = await run(["adapt", "checklist", "alt-harness", ...args]);
+      expect(code, `args=${args.join(" ")}`).toBe(1);
+      expect(consoleErr.join("")).toMatch(/非法|缺少/);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("verify 不写锚点树(GWT 零改动红线):整树快照前后一致", async () => {
+    setup();
+    const snap: Record<string, string> = {};
+    const walk = (d: string): void => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const abs = join(d, e.name);
+        if (e.isDirectory()) walk(abs);
+        else snap[abs.slice(root.length + 1)] = readFileSync(abs, "utf-8");
+      }
+    };
+    walk(root);
+    const before = JSON.stringify(snap);
+    captureStdout();
+    await run(["adapt", "verify", "dsh", "--root", root]);
+    const after: Record<string, string> = {};
+    const walk2 = (d: string): void => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const abs = join(d, e.name);
+        if (e.isDirectory()) walk2(abs);
+        else after[abs.slice(root.length + 1)] = readFileSync(abs, "utf-8");
+      }
+    };
+    walk2(root);
+    expect(JSON.stringify(after)).toBe(before);
+  });
+});
