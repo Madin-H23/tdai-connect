@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync, symlinkSync, lstatSync, linkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { run, buildProgram, COMMANDS } from "./cli.js";
 
 afterEach(() => {
@@ -799,5 +800,367 @@ describe("T13 adapt init/recon CLI 接线(issue #13)", () => {
     expect(code).toBe(0);
     expect(out.join("")).toContain("x-deepseek-harness-session-id");
     expect(out.join("")).not.toContain("session-abcd-1234"); // header 值不回显
+  });
+});
+
+/**
+ * T14 adapt scaffold CLI 接线(issue #14):把已审内核 generateScaffold 接到 CLI。
+ * 沙箱纪律:root(假锚点源码树)/out 全在 tmp,严禁触碰真实上游 v3-wt 工作树与真实配置。
+ * 产物落 --out(patch/manifest/骨架),锚点源码树零改动(GWT③ 的 CLI 级断言)。
+ */
+describe("T14 adapt scaffold CLI 接线(issue #14)", () => {
+  let root: string;
+  let outDir: string;
+
+  /** 造假锚点源码树(内容逐字取自 b26cd24 七落点片段,含 dsh golden 痕迹),绝不碰真实上游。 */
+  const setup = (): void => {
+    root = mkdtempSync(join(tmpdir(), "tdai-t14-anchor-"));
+    // 审查 P2:--out 不得位于 root 内(否则产物写进锚点树破 GWT③)——测试也须分离
+    outDir = mkdtempSync(join(tmpdir(), "tdai-t14-out-"));
+    const files: Record<string, string> = {
+      "MemoryProxy/src/agent-adapters/types.ts": `export type AgentKind =\n  | "claude-code" | "dsh" | "opencode"\n  | "unknown";`,
+      "MemoryProxy/src/agent-adapters/index.ts": `import { dshAdapter } from "./dsh.js";\nimport { defaultAdapter } from "./default.js";\nexport function resolveAgentAdapter(x: string) {\n  switch (x) {\n    case "dsh": return dshAdapter;\n    default: return defaultAdapter;\n  }\n}`,
+      "MemoryProxy/src/pipeline/strategies/agent/index.ts": `import { dshStrategy } from "./dsh.js";\nexport function resolveAgentStrategy(x: string) {\n  switch (x) {\n    case "dsh": return dshStrategy;\n    default: return defaultStrategy;\n  }\n}`,
+      "MemoryProxy/src/credit-reporter.ts": `if (/^(claude-code|cursor|dsh|opencode|pi)$/i.test(agent)) {`,
+      "MemoryProxy/src/supported-agents.ts": `export const DEFAULT_SUPPORTED_AGENTS = [\n  { agent_source: "dsh", protocol: "openai-chat", display_name: "DeepSeek" },\n];`,
+      "MemoryCore/tdai-gateway.standalone.yaml": `upstream:\n  supportedAgents:\n    - agent_source: dsh\n      protocol: openai-chat\n      display_name: DeepSeek`,
+      "MemoryProxy/src/session/session-key.ts": `const sid =\n  c.req.header("x-deepseek-harness-session-id") ??\n  c.req.header("x-chat-id");`,
+      "MemoryProxy/src/session/preset.ts": `export const HEADER_ONLY_AGENTS: ReadonlySet<string> = new Set([\n  "hermes", "openclaw", "pi",\n]);`,
+      "MemoryProxy/src/pipeline/runners/openai-chat.ts": `const _dshHeadless = agentSource === "dsh" && (() => {\n  return true;\n})();\nif (_dshHeadless) { /* bypass */ }`,
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(root, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, "utf-8");
+    }
+  };
+  afterEach(() => {
+    if (root) rmSync(root, { recursive: true, force: true });
+    if (outDir) rmSync(outDir, { recursive: true, force: true });
+    root = "";
+    outDir = "";
+  });
+
+  /** 递归采集锚点树全部文件的相对路径→内容快照(用于 GWT③ 整树零改动断言)。 */
+  const snapshotTree = (base: string): Record<string, string> => {
+    const snap: Record<string, string> = {};
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const abs = join(dir, e.name);
+        if (e.isDirectory()) walk(abs);
+        else snap[abs.slice(base.length + 1)] = readFileSync(abs, "utf-8");
+      }
+    };
+    walk(base);
+    return snap;
+  };
+
+  it("GWT: Given 假锚点树 When adapt scaffold --root --out Then 产物 patch/manifest/骨架落 out 且锚点树整树零改动", async () => {
+    setup();
+    const beforeTree = snapshotTree(root);
+    const out = captureStdout();
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+      "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt Harness",
+      "--session-form", "headless", "--session-header", "x-alt-session",
+    ]);
+    expect(code, out.join("")).toBe(0);
+    // 产物落 out
+    expect(existsSync(join(outDir, "manifest.json"))).toBe(true);
+    expect(existsSync(join(outDir, "patches"))).toBe(true);
+    expect(existsSync(join(outDir, "new-files"))).toBe(true);
+    const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf-8"));
+    expect(manifest.anchorCommit).toBe("b26cd24");
+    // GWT③ 整树零改动:锚点树文件集合与内容逐项不变(审查 P2:原来只查 1 个文件太弱)
+    expect(snapshotTree(root)).toEqual(beforeTree);
+    const text = out.join("");
+    expect(text).toContain("alt-harness");
+    expect(text).toMatch(/落点|patch|manifest/);
+  });
+
+  it("审查 P2: Given --out 落在 --root 内 When scaffold Then 中文拒绝(守 GWT③ 锚点树零改动)", async () => {
+    setup();
+    const { consoleErr } = captureStderr();
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root, "--out", join(root, "inside"),
+      "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+      "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/不得位于|须分离|零改动/);
+  });
+
+  it("★P1 回归: Given --out 经大小写变体/符号链接指向 root 内 When scaffold Then 仍中文拒绝(守 GWT③)", async () => {
+    setup();
+    const symlinkMod = await import("node:fs");
+    // 分支1:大小写变体(NTFS/macOS 默认不敏感文件系统有效;Linux 区分大小写跳过该分支)
+    if (process.platform === "win32" || process.platform === "darwin") {
+      const { consoleErr } = captureStderr();
+      const variant = join(root.toUpperCase(), "inside");
+      const code = await run([
+        "adapt", "scaffold", "alt-harness", "--root", root, "--out", variant,
+        "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+        "--session-form", "form", "--session-header", "",
+      ]);
+      expect(code, "大小写变体应被拒").toBe(1);
+      expect(consoleErr.join("")).toMatch(/不得位于|须分离|零改动/);
+      vi.restoreAllMocks();
+    }
+    // 分支2:符号链接/junction 从 root 外指向 root 内(跨平台可建 symlink 即可测)
+    let linkOutside: string | undefined;
+    try {
+      linkOutside = join(mkdtempSync(join(tmpdir(), "tdai-t14-link-")), "link-to-root");
+      symlinkMod.symlinkSync(root, linkOutside, "junction");
+      const nestedOut = join(linkOutside, "inside");
+      const { consoleErr } = captureStderr();
+      const code = await run([
+        "adapt", "scaffold", "alt-harness", "--root", root, "--out", nestedOut,
+        "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+        "--session-form", "form", "--session-header", "",
+      ]);
+      expect(code, "符号链接指向 root 内应被拒").toBe(1);
+      expect(consoleErr.join("")).toMatch(/不得位于|须分离|零改动/);
+    } catch (e) {
+      // junction 在某些平台/权限下不可建——不误判为失败,明示跳过该分支
+      if ((e as NodeJS.ErrnoException).code === "EPERM" || (e as NodeJS.ErrnoException).code === "EACCES") {
+        // 跳过,由大小写分支覆盖主路径
+      } else {
+        throw e;
+      }
+    } finally {
+      vi.restoreAllMocks();
+      if (linkOutside) {
+        try { symlinkMod.rmSync(dirname(linkOutside), { recursive: true, force: true }); } catch { /* 已清理 */ }
+      }
+    }
+    // 锚点树仍整树零改动(即便拒绝路径也不触碰 root)
+    expect(existsSync(join(root, "inside"))).toBe(false);
+  });
+
+  it("审查 P2: Given --anchor-commit 非法/--display-name 空白/数字开头 client → 中文拒绝", async () => {
+    setup();
+    for (const args of [
+      ["--anchor-commit", "not-a-sha"],
+      ["--display-name", "   "],
+    ]) {
+      const { consoleErr } = captureStderr();
+      const code = await run([
+        "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+        "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+        "--session-form", "form", "--session-header", "", ...args,
+      ]);
+      expect(code, `args=${args.join(" ")}`).toBe(1);
+      expect(consoleErr.join("")).toMatch(/非法|缺少|空白/);
+      vi.restoreAllMocks();
+    }
+    // 数字开头 client → 内核 camel 标识符校验拒绝
+    const { consoleErr } = captureStderr();
+    const code = await run([
+      "adapt", "scaffold", "123agent", "--root", root, "--out", outDir,
+      "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+      "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/client 非法|标识符/);
+  });
+
+  it("★P2 回归: Given 注入型 --display-name/--session-header When scaffold Then 中文拒绝(防生成代码/YAML 注入)", async () => {
+    setup();
+    const badInputs: [string, string[]][] = [
+      ["--display-name", ['A"B', "A\\B", "A\nB", "A: B", "A #B", "[x]", "&anchor"]],
+      ["--session-header", ['x-bad"header', "x bad", "x@bad", "a\\b"]],
+    ];
+    for (const [flag, vals] of badInputs) {
+      for (const val of vals) {
+        const { consoleErr } = captureStderr();
+        const code = await run([
+          "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+          "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+          "--session-form", "form", "--session-header", "", flag, val,
+        ]);
+        expect(code, `${flag}=${JSON.stringify(val)} 应被拒`).toBe(1);
+        expect(consoleErr.join(""), `${flag}=${JSON.stringify(val)}`).toMatch(/非法/);
+        vi.restoreAllMocks();
+      }
+    }
+    // 合法显示名(含中文/常见标点)仍放行
+    const { consoleErr } = captureStderr();
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+      "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "深度求索(Alt)-v2",
+      "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code, consoleErr.join("")).toBe(0);
+  });
+
+  it("★P2 回归: Given 上次生成残留旧 patch When 换 session-form 重生成 Then 旧产物被清空(防误 apply)", async () => {
+    setup();
+    // 模拟上次 header-only 生成的陈旧产物
+    mkdirSync(join(outDir, "patches"), { recursive: true });
+    writeFileSync(join(outDir, "patches", "STALE-preset.patch"), "stale content", "utf-8");
+    writeFileSync(join(outDir, "patches", "STALE-other.patch"), "stale content", "utf-8");
+    mkdirSync(join(outDir, "new-files"), { recursive: true });
+    writeFileSync(join(outDir, "new-files", "STALE-old.ts"), "stale", "utf-8");
+    // 写一份 --out 根下的用户文件,验证不被误删
+    writeFileSync(join(outDir, "user-notes.txt"), "keep me", "utf-8");
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+      "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+      "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code).toBe(0);
+    const patches = readdirSync(join(outDir, "patches"));
+    expect(patches.some((f) => f.startsWith("STALE-")), "陈旧 patch 应被清空").toBe(false);
+    expect(patches.length).toBeGreaterThan(0); // 新 patch 已生成
+    const newFiles = readdirSync(join(outDir, "new-files"));
+    expect(newFiles.some((f) => f.startsWith("STALE-")), "陈旧骨架应被清空").toBe(false);
+    expect(existsSync(join(outDir, "user-notes.txt")), "--out 根下用户文件不应被删").toBe(true);
+  });
+
+  it("★P2 回归: Given CLI 产物 patch When git apply --check on 锚点树 Then 全部可 apply 且语义含新 client(钉死 EOF/最小 hunk)", async () => {
+    setup();
+    // 把假锚点树做成临时 git 仓库(纯沙箱,绝不碰真实上游)
+    const git = (args: string[]): string => execFileSync("git", args, { cwd: root, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@local"]);
+    git(["config", "user.name", "test"]);
+    git(["add", "."]);
+    git(["commit", "-qm", "anchor"]);
+
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+      "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt Harness",
+      "--session-form", "headless", "--session-header", "x-alt-session",
+    ]);
+    expect(code, "scaffold 应成功").toBe(0);
+
+    const patchDir = join(outDir, "patches");
+    const patchFiles = readdirSync(patchDir).filter((f) => f.endsWith(".patch"));
+    // headless + hasSessionHeader → 8 落点(L1-L7 + session-key)
+    expect(patchFiles.length).toBe(8);
+    for (const pf of patchFiles) {
+      const patchPath = join(patchDir, pf);
+      expect(() => git(["apply", "--check", patchPath]), `${pf} 应可 git apply --check`).not.toThrow();
+    }
+    // 实际 apply 后:逐文件语义正确(不只是格式可 apply)
+    for (const pf of patchFiles) git(["apply", join(patchDir, pf)]);
+    const factoryAfter = readFileSync(join(root, "MemoryProxy/src/agent-adapters/index.ts"), "utf-8");
+    expect(factoryAfter).toContain('case "alt-harness": return altHarnessAdapter;');
+    expect(factoryAfter).toMatch(/case "dsh":\s*\n?\s*return dshAdapter;/);
+    const kindsAfter = readFileSync(join(root, "MemoryProxy/src/agent-adapters/types.ts"), "utf-8");
+    expect(kindsAfter).toContain('| "alt-harness"');
+    // ★P1 回归(四件套复核抓):gateway yaml 是唯一无末尾换行落点——apply 后新 entry 必须与 dsh 末行分行,
+    // 不得粘成 `display_name: DeepSeek    - agent_source: alt-harness`(no-newline 标记打错→语义损坏)。
+    const yamlAfter = readFileSync(join(root, "MemoryCore/tdai-gateway.standalone.yaml"), "utf-8");
+    expect(yamlAfter, "dsh 末行不得与追加行粘连").not.toMatch(/DeepSeek[^\r\n]*- agent_source/);
+    expect(yamlAfter).toMatch(/display_name: DeepSeek[\r]?\n/); // dsh 末行已变成有换行(独立行)
+    expect(yamlAfter).toMatch(/^\s*- agent_source: alt-harness/m); // 新 entry 独占一行
+    expect(yamlAfter).toContain("display_name: Alt Harness");
+  });
+
+  it("★P2 回归: Given out 根 manifest.json 是指向锚点树的硬链接/符号链接 When scaffold Then 原子替换不覆写 root(GWT③)", async () => {
+    // 安全复核二轮抓:原 lstat 闸漏两类绕过(悬空符号链接 existsSync=false 短路 / 硬链接 isSymbolicLink=false)。
+    // 根治=临时文件+renameSync 原子替换。本用例验证:即使 out 根预置指向 root 源码的链接,scaffold 成功后
+    // root 源码逐字节不变、manifest 变成独立正常文件(链接被替换而非被写穿)。
+    const runScaffoldWithLinkedManifest = async (linkKind: "hard" | "sym"): Promise<boolean> => {
+      setup();
+      const target = join(root, "MemoryProxy/src/agent-adapters/types.ts");
+      const original = readFileSync(target, "utf-8");
+      const manifestPath = join(outDir, "manifest.json");
+      let linked = false;
+      try {
+        if (linkKind === "hard") {
+          linkSync(target, manifestPath); // 硬链接跨平台可用(NTFS/posix)
+          linked = true;
+        } else {
+          symlinkSync(target, manifestPath, "file"); // 符号链接在 Windows 需 dev mode
+          linked = true;
+        }
+      } catch (e) {
+        const c = (e as NodeJS.ErrnoException).code;
+        if (c === "EPERM" || c === "EACCES" || c === "ENOTSUP" || c === "EEXIST") return false; // 平台不支持则跳过
+        throw e;
+      }
+      if (!linked) return false;
+      const { consoleErr } = captureStderr();
+      const code = await run([
+        "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+        "--anchor-commit", "b26cd24", "--protocol", "openai-chat", "--display-name", "Alt",
+        "--session-form", "form", "--session-header", "",
+      ]);
+      expect(code, `${linkKind} 链接下 scaffold 应成功,consoleErr=${consoleErr.join("")}`).toBe(0);
+      expect(readFileSync(target, "utf-8"), `${linkKind}: 锚点源码不得被覆写(GWT③)`).toBe(original);
+      // manifest 应是独立正常 JSON 文件,不再是链接
+      expect(lstatSync(manifestPath).isSymbolicLink()).toBe(false);
+      expect(JSON.parse(readFileSync(manifestPath, "utf-8")).anchorCommit).toBe("b26cd24");
+      return true;
+    };
+    // 硬链接必测(跨平台);符号链接平台不支持则跳过
+    expect(await runScaffoldWithLinkedManifest("hard"), "硬链接用例应实际执行").toBe(true);
+    await runScaffoldWithLinkedManifest("sym");
+  });
+
+  it("GWT: --anchor-commit 参数化 → manifest 记录指定 SHA(非写死默认)", async () => {
+    setup();
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+      "--anchor-commit", "22dca42", "--protocol", "openai-chat", "--display-name", "Alt",
+      "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code).toBe(0);
+    const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf-8"));
+    expect(manifest.anchorCommit).toBe("22dca42"); // 倒逼内核 opts 支持 anchorCommit 参数化
+  });
+
+  it("非默认: --protocol anthropic + --session-form header-only → patch 按实生成", async () => {
+    setup();
+    const out = captureStdout();
+    const code = await run([
+      "adapt", "scaffold", "my-agent", "--root", root, "--out", outDir,
+      "--protocol", "anthropic", "--display-name", "My Agent",
+      "--session-form", "header-only", "--session-header", "",
+    ]);
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toContain("anthropic");
+    expect(text).toContain("header-only");
+  });
+
+  it("审查边界: Given 锚点树缺 dsh golden When scaffold Then 中文 fail-closed 错", async () => {
+    setup();
+    // 破坏 dsh 痕迹 → 内核 fail-closed
+    writeFileSync(join(root, "MemoryProxy/src/agent-adapters/types.ts"), "export type AgentKind = | \"claude-code\" | \"unknown\";", "utf-8");
+    const { consoleErr } = captureStderr();
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root, "--out", outDir,
+      "--protocol", "openai-chat", "--display-name", "Alt", "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/锚点|golden|dsh/);
+  });
+
+  it("审查边界: Given scaffold 缺 --out When 运行 Then 中文报错", async () => {
+    setup();
+    const { consoleErr } = captureStderr();
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", root,
+      "--protocol", "openai-chat", "--display-name", "Alt", "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/--out/);
+  });
+
+  it("审查边界: Given --root 指向普通文件 When scaffold Then 中文报错不吐栈", async () => {
+    setup();
+    const file = join(root, "not-a-dir.txt");
+    writeFileSync(file, "x", "utf-8");
+    const { consoleErr } = captureStderr();
+    const code = await run([
+      "adapt", "scaffold", "alt-harness", "--root", file, "--out", outDir,
+      "--protocol", "openai-chat", "--display-name", "Alt", "--session-form", "form", "--session-header", "",
+    ]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/非目录|须指向目录/);
+    expect(consoleErr.join("")).not.toMatch(/ENOTDIR|not a directory/);
   });
 });

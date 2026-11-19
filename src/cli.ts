@@ -1,6 +1,6 @@
 import { Command } from "commander";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync, rmSync, renameSync } from "node:fs";
+import { dirname, isAbsolute, resolve, join, sep, basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   draftFromAnswers,
@@ -17,6 +17,7 @@ import { runEngine } from "./engine/engine.js";
 import { getBuiltIn, listBuiltIn } from "./descriptors/index.js";
 import { rollback as ledgerRollback, readLedger, LedgerCorruptedError } from "./ledger/ledger.js";
 import { initRecon, analyzeRecon, type ReconFixture, type ReconMeta } from "./adapt/recon.js";
+import { generateScaffold, DEFAULT_ANCHOR, type ScaffoldSnapshot, type ScaffoldOptions } from "./adapt/scaffold.js";
 
 /**
  * T01 CLI 骨架 + T05b connect 运行时接线(issue #23)。
@@ -56,6 +57,44 @@ async function askMissing(missing: string[]): Promise<Record<string, string>> {
 /** 空串归一为 undefined(T05b 审查 P1-1:交互回车默认→"" 直穿 ?? 兜底)。 */
 const cleanStr = (v: string | undefined): string | undefined =>
   v && v.trim() ? v.trim() : undefined;
+
+/**
+ * 审查 P2:displayName 直接进 TS 字符串字面量 `"..."` 与 YAML 裸标量 `display_name: ...`。
+ * 拒绝会断出代码/注入 YAML 的字符:控制字符/换行/双引号/反斜杠(断 TS 字符串)及 YAML 结构指示符
+ * (`: #[]{}&*!|>'"%@\`` 等,避免裸标量被解析为映射/锚点/标签/多行块)。保留中文等 Unicode 字母数字。
+ */
+function safeDisplayName(v: string): boolean {
+  return !/[\x00-\x1F\x7F"\\:#\[\]{}&*!|>'%@`,]/.test(v);
+}
+
+/** 审查 P2:sessionHeaderName 进 c.req.header("..."),须是合法 HTTP header token(RFC 7230)。 */
+const HTTP_TOKEN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+
+/**
+ * 把路径归一为「真实路径 + 统一大小写」用于隔离闸比较(审查 P1:--out 大小写/符号链接绕过破 GWT③)。
+ * - realpathSync 解析 junction/符号链接/8.3 短名,得真实落点;路径不存在时沿父目录回溯到最近的已存在祖先,
+ *   先 realpath 祖先再拼回剩余段,兼容「--out 指向待新建目录但其父经符号链接」的情况。
+ * - Windows/NTFS 大小写不敏感:小写归一,使 `C:\Repo\Anchor` 与 `c:\repo\anchor\inside` 比出同一前缀。
+ */
+function normalizedRealPath(p: string): string {
+  const abs = resolve(p);
+  const parts: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break; // 已到根仍不存在,退出(不会无限循环)
+    parts.unshift(basename(cur));
+    cur = parent;
+  }
+  let real: string;
+  try {
+    real = realpathSync(cur);
+  } catch {
+    real = cur;
+  }
+  const joined = parts.length ? join(real, ...parts) : real;
+  return process.platform === "win32" ? joined.toLowerCase() : joined;
+}
 
 async function runConnect(args: {
   harness?: string;
@@ -275,20 +314,118 @@ function runRollback(args: { txId?: string; ledger?: string }): void {
  * 沙箱纪律:root/fixtures 全部由 flag 注入,默认落 cwd 下的上游仓库结构,测试/生产都可隔离。
  * 判断类维度(session header/首帧真输入/options)按内核 needsConfirm 原样标注候选,不替用户拍板。
  */
-const ADAPT_USAGE = "adapt 用法: adapt init <client> [--root <dir>] | adapt recon <client> --fixtures <file> [--root <dir>]";
+const ADAPT_USAGE = "adapt 用法: adapt init <client> [--root <dir>] | adapt recon <client> --fixtures <file> [--root <dir>] | adapt scaffold <client> --out <dir> [--root <dir>] [--anchor-commit <sha>]";
+
+/**
+ * 生成标准 unified diff(最小 hunk + 3 行上下文),供 git apply 在锚点工作树上复核(GWT②)。
+ * 全文件替换形态 git apply 会拒收,故只替换 before/after 的真实差异段。
+ */
+/**
+ * 生成标准 unified diff(最小 hunk + 3 行上下文),供 git apply 在锚点工作树上复核(GWT②)。
+ *
+ * EOF 换行态处理(P1③,四件套复核抓出的语义缺陷):git 用 `\ No newline at end of file` 标记表达
+ * "该行无末尾换行"。三种情形必须区分:
+ *  a) before 末行无换行、after 对应行也无换行且仍是末行(纯追加在它之前) → context 行后补单个标记。
+ *  b) 删除段末行(before 末行无换行) → 该 `-` 行后补标记。
+ *  c) 新增段末行(after 末行无换行) → 该 `+` 行后补标记。
+ *  ★关键陷阱:无换行的 before 末行若在 after 中变成"非末行"(其后追加了新行,换行态从无→有),
+ *    不能把它当 context 行补标记——那等于谎称新文件该行也无换行,git apply 会把后续 `+` 行拼到它上面
+ *    (实测 `display_name: DeepSeek    - agent_source: alt-harness` 粘行,YAML 损坏)。正确做法是把它
+ *    拆成 `-旧行`(+no-newline 标记) + `+旧行`(正常换行)两行表达换行态变化。
+ */
+function minimalUnifiedDiff(before: string, after: string, path: string): string {
+  const beforeNoNewline = before.length > 0 && !before.endsWith("\n");
+  const afterNoNewline = after.length > 0 && !after.endsWith("\n");
+  const b = before.split("\n");
+  const a = after.split("\n");
+  if (b.length > 0 && b[b.length - 1] === "") b.pop(); // 末尾换行的产物,不是真实文件行
+  if (a.length > 0 && a[a.length - 1] === "") a.pop();
+  let pre = 0;
+  while (pre < b.length && pre < a.length && b[pre] === a[pre]) pre++;
+  let suf = 0;
+  while (
+    suf < b.length - pre && suf < a.length - pre &&
+    b[b.length - 1 - suf] === a[a.length - 1 - suf]
+  ) suf++;
+  const ctx = 3;
+  const hbStart = Math.max(0, pre - ctx);
+  const hbEnd = Math.min(b.length, b.length - suf + ctx);
+  const haStart = Math.max(0, pre - ctx);
+  const haEnd = Math.min(a.length, a.length - suf + ctx);
+  const bLast = b.length - 1;
+  const aLast = a.length - 1;
+  const NL = "\\ No newline at end of file";
+  const out: string[] = [
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    `@@ -${hbStart + 1},${hbEnd - hbStart} +${haStart + 1},${haEnd - haStart} @@`,
+  ];
+  // 输出一个 context 行:处理换行态变化(单侧末行无换行 → 拆 -/+ 对)。
+  const pushContext = (bi: number, ai: number): void => {
+    const bNoNL = beforeNoNewline && bi === bLast;
+    const aNoNL = afterNoNewline && ai === aLast;
+    if (bNoNL && aNoNL) {
+      out.push(" " + b[bi], NL); // 两侧都无换行且都是末行:单个标记
+    } else if (bNoNL || aNoNL) {
+      // 仅一侧无换行(换行态变化):拆成 -/+ 对,各自带正确标记,避免 git 把后续行粘连
+      out.push("-" + b[bi]);
+      if (bNoNL) out.push(NL);
+      out.push("+" + a[ai]);
+      if (aNoNL) out.push(NL);
+    } else {
+      out.push(" " + b[bi]);
+    }
+  };
+  for (let i = hbStart; i < pre; i++) pushContext(i, i); // 公共前缀(before/after 索引相同)
+  for (let i = pre; i < b.length - suf; i++) {
+    out.push("-" + b[i]);
+    if (beforeNoNewline && i === bLast) out.push(NL); // 删除段末行
+  }
+  for (let i = pre; i < a.length - suf; i++) {
+    out.push("+" + a[i]);
+    if (afterNoNewline && i === aLast) out.push(NL); // 新增段末行
+  }
+  // 公共后缀:before 索引 i 对应 after 索引 i - b.length + a.length
+  for (let i = b.length - suf; i < hbEnd; i++) pushContext(i, i - b.length + a.length);
+  out.push("");
+  return out.join("\n");
+}
+
+/** scaffold 锚点 7(+2 可选 session form)落点相对路径(实测 b26cd24,与内核 snapshot 字段一一对应)。 */
+const SCAFFOLD_SOURCES: Record<keyof ScaffoldSnapshot, string> = {
+  agentKinds: "MemoryProxy/src/agent-adapters/types.ts",
+  factoryIndex: "MemoryProxy/src/agent-adapters/index.ts",
+  strategyIndex: "MemoryProxy/src/pipeline/strategies/agent/index.ts",
+  creditReporter: "MemoryProxy/src/credit-reporter.ts",
+  supportedAgents: "MemoryProxy/src/supported-agents.ts",
+  gatewayYaml: "MemoryCore/tdai-gateway.standalone.yaml",
+  sessionKey: "MemoryProxy/src/session/session-key.ts",
+  headerOnlyPreset: "MemoryProxy/src/session/preset.ts",
+  headlessRunner: "MemoryProxy/src/pipeline/runners/openai-chat.ts",
+};
+/** 必读的 7 落点(缺则报错);L7 两落点按 sessionForm 需要才读。 */
+const SCAFFOLD_REQUIRED: (keyof ScaffoldSnapshot)[] = [
+  "agentKinds", "factoryIndex", "strategyIndex", "creditReporter", "supportedAgents", "gatewayYaml", "sessionKey",
+];
 
 function runAdapt(args: {
   subcommand?: string;
   client?: string;
   root?: string;
   fixtures?: string;
+  out?: string;
+  anchorCommit?: string;
+  protocol?: string;
+  displayName?: string;
+  sessionForm?: string;
+  sessionHeader?: string;
 }): void {
   const { subcommand, client } = args;
   const root = resolve(args.root ?? ".");
 
-  if (!subcommand) throw new Error(`adapt 缺少子命令(init/recon)。${ADAPT_USAGE}`);
-  if (subcommand !== "init" && subcommand !== "recon") {
-    throw new Error(`未知 adapt 子命令「${subcommand}」(当前支持 init/recon)。${ADAPT_USAGE}`);
+  if (!subcommand) throw new Error(`adapt 缺少子命令(init/recon/scaffold)。${ADAPT_USAGE}`);
+  if (subcommand !== "init" && subcommand !== "recon" && subcommand !== "scaffold") {
+    throw new Error(`未知 adapt 子命令「${subcommand}」(当前支持 init/recon/scaffold)。${ADAPT_USAGE}`);
   }
   if (!client) throw new Error(`adapt ${subcommand} 缺少客户端名。${ADAPT_USAGE}`);
 
@@ -303,6 +440,124 @@ function runAdapt(args: {
     console.log(`  文件:${result.files.join(" / ")}`);
     console.log("  下一步:按 README.md 抓包→样本填入 fixture→跑 adapt recon --fixtures <样本.json>→把输出人工填入 diff-table.md(判断类须人工确认,不自动写盘)");
     console.log("  ⚠ 抓包前删掉 Authorization/Cookie/token 等凭据值,仅留 header 名与结构(凭据脱敏)。");
+    return;
+  }
+
+  // scaffold:从锚点源码树实提取 7 落点快照 → 内核生成 patch → 产物写 --out(锚点树零改动)
+  if (subcommand === "scaffold") {
+    if (existsSync(root) && !statSync(root).isDirectory()) {
+      throw new Error(`锚点源码根目录被非目录占用:${root}(--root 须指向目录)`);
+    }
+    if (!args.out) throw new Error(`adapt scaffold 缺少 --out <产物目录>。${ADAPT_USAGE}`);
+    const outDir = resolve(root, args.out);
+    // 审查 P1:--out 落在 root 内会把产物写进锚点源码树,破坏「官方工作树零改动」(GWT③)——显式拒绝。
+    // 归一为真实路径+统一大小写后比较:挡住大小写变体(NTFS 不敏感)、junction/符号链接指向 root 内的绕过。
+    const rootReal = normalizedRealPath(root);
+    const outReal = normalizedRealPath(outDir);
+    if (outReal === rootReal || outReal.startsWith(rootReal.endsWith(sep) ? rootReal : rootReal + sep)) {
+      throw new Error(`产物目录 --out 不得位于锚点源码根 --root 之内:${outDir}(须分离,保证锚点树零改动)`);
+    }
+    if (existsSync(outDir) && !statSync(outDir).isDirectory()) {
+      throw new Error(`产物目录被非目录占用:${outDir}(--out 须指向目录)`);
+    }
+    // 审查 P2:anchorCommit 格式校验(防止任意字符串冒用为溯源锚点)
+    const anchorCommit = args.anchorCommit ?? DEFAULT_ANCHOR;
+    if (!/^[0-9a-f]{7,40}$/i.test(anchorCommit)) {
+      throw new Error(`--anchor-commit 非法:${anchorCommit}(须 7-40 位十六进制 commit sha)`);
+    }
+    // 必填能力 flag(判断类不替用户拍板,须显式给出)
+    if (!args.protocol || !["openai-chat", "openai-responses", "anthropic"].includes(args.protocol)) {
+      throw new Error(`--protocol 非法或缺失:${args.protocol ?? "(空)"}(须 openai-chat|openai-responses|anthropic)`);
+    }
+    const displayName = cleanStr(args.displayName);
+    if (!displayName) throw new Error("adapt scaffold 缺少或空白 --display-name(客户端显示名)");
+    // 审查 P2:displayName 直接插值进 TS 字符串字面量与 YAML 裸标量——拒绝引号/换行/YAML 结构符,防注入生成代码
+    if (!safeDisplayName(displayName)) {
+      throw new Error(`--display-name 非法:${displayName}(不得含引号/反斜杠/换行/控制字符或 YAML 结构符 :#[]{}&*!|>'%@\`)`);
+    }
+    if (!args.sessionForm || !["header-only", "headless", "form"].includes(args.sessionForm)) {
+      throw new Error(`--session-form 非法或缺失:${args.sessionForm ?? "(空)"}(须 header-only|headless|form)`);
+    }
+    // --session-header 的值即专属头名(如 x-alt-session);空/未给 = 无专属头(判断类不自行拍板)
+    const sessionHeaderName = cleanStr(args.sessionHeader);
+    // 审查 P2:header 名进 c.req.header("...")——须合法 HTTP token,拒绝引号等注入字符
+    if (sessionHeaderName !== undefined && !HTTP_TOKEN.test(sessionHeaderName)) {
+      throw new Error(`--session-header 非法:${sessionHeaderName}(须合法 HTTP header token:字母数字开头,其后字母数字或连字符)`);
+    }
+    const hasHeader = sessionHeaderName !== undefined;
+
+    // 从锚点源码树逐字读落点(只读取证,不写锚点树——GWT③)。7 必读缺失报错;L7 两落点(按能力需要)缺失跳过,内核按需报错。
+    const snapshot = {} as ScaffoldSnapshot;
+    for (const [key, rel] of Object.entries(SCAFFOLD_SOURCES) as [keyof ScaffoldSnapshot, string][]) {
+      const abs = join(root, rel);
+      const required = SCAFFOLD_REQUIRED.includes(key);
+      if (!existsSync(abs)) {
+        if (required) throw new Error(`锚点源码缺失:${abs}(--root 须指向含上游 7 落点的源码树)`);
+        continue; // L7 可选落点缺失 → undefined,内核 L7 需要时会明确报错
+      }
+      try {
+        snapshot[key] = readFileSync(abs, "utf-8");
+      } catch (err) {
+        throw new Error(`锚点源码读取失败:${abs}——${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const options: ScaffoldOptions = {
+      client: client as string,
+      protocol: args.protocol as ScaffoldOptions["protocol"],
+      displayName,
+      capabilities: { sessionForm: args.sessionForm as ScaffoldOptions["capabilities"]["sessionForm"], hasSessionHeader: hasHeader, sessionHeaderName },
+      anchorCommit,
+    };
+    const result = generateScaffold(snapshot, options);
+
+    // 产物落 --out(不碰锚点树):manifest.json + patches/*.patch + new-files/*。审查 P2:写入异常统一中文包裹
+    try {
+      // 审查 P2:换 session-form 重生成时旧 patch/骨架会残留(如上次 header-only 的 preset.patch),
+      // 审阅者 apply 全部会误用陈旧补丁——写入前先清空本工具的两个产物子目录(只清 patches/new-files,
+      // 不动 --out 根下其它用户文件)。
+      for (const sub of ["patches", "new-files"]) {
+        const subAbs = join(outDir, sub);
+        if (existsSync(subAbs)) rmSync(subAbs, { recursive: true, force: true });
+      }
+      mkdirSync(join(outDir, "patches"), { recursive: true });
+      mkdirSync(join(outDir, "new-files"), { recursive: true });
+      // 审查 P2(安全复核二轮):out 根 manifest.json 不在 rmSync 清理范围。直接 writeFileSync 会被两类链接绕过破 GWT③:
+      //  ①悬空符号链接——existsSync 跟随返回 false,lstat 闸被跳过,write 跟随链接在 root 内新建文件;
+      //  ②硬链接——isSymbolicLink=false,write 以 'w' 截断同一 inode,直接覆写 root 源码。
+      // 根治:写唯一临时文件后 renameSync 原子替换——rename 替换「目录项」而非跟随链接/写原 inode,
+      // 一次封死符号链接+硬链接+TOCTOU。(patches/new-files 写入前已 rmSync+重建,符号链接目录已被删,内部安全)
+      const manifestPath = join(outDir, "manifest.json");
+      const manifestTmp = join(outDir, `.manifest.json.tmp-${process.pid}-${Date.now()}`);
+      try {
+        writeFileSync(manifestTmp, JSON.stringify(result.manifest, null, 2) + "\n", "utf-8");
+        renameSync(manifestTmp, manifestPath);
+      } finally {
+        if (existsSync(manifestTmp)) rmSync(manifestTmp, { force: true });
+      }
+      for (const p of result.patches) {
+        const patchFile = join(outDir, "patches", p.path.replace(/[\\/]/g, "__") + ".patch");
+        // 生成标准 unified diff:找 before/after 公共前后缀,仅替换中间差异段 + 3 行上下文。
+        // 审查发现:全文件替换的 `@@ -1,N +1,M @@` + 全 -/全 + 形态 git apply 拒收(GWT② 失效)——须最小 hunk。
+        writeFileSync(patchFile, minimalUnifiedDiff(p.before, p.after, p.path), "utf-8");
+      }
+      for (const f of result.newFiles) {
+        const abs = join(outDir, "new-files", f.path.replace(/[\\/]/g, "__"));
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, f.content, "utf-8");
+      }
+      writeFileSync(join(outDir, "new-files", result.testFile.path.replace(/[\\/]/g, "__")), result.testFile.content, "utf-8");
+    } catch (err) {
+      throw new Error(`产物写入失败:${outDir}——${err instanceof Error ? err.message : String(err)}(检查 --out 路径权限与磁盘空间)`);
+    }
+
+    console.log(`adapt scaffold(${client}) 锚点 ${result.manifest.anchorCommit}:`);
+    console.log(`  生成参数:protocol=${args.protocol},session-form=${args.sessionForm},session-header=${sessionHeaderName ?? "(无)"},display-name=${displayName},anchor=${anchorCommit}`);
+    console.log(`  落点 patch:${result.patches.length} 处 → ${join(outDir, "patches")}`);
+    for (const p of result.patches) console.log(`    - ${p.path}`);
+    console.log(`  manifest:${join(outDir, "manifest.json")}(锚点+每文件 sha256,供复核)`);
+    console.log(`  新建骨架:${result.newFiles.length} 文件 + 1 自测 → ${join(outDir, "new-files")}`);
+    console.log("  ⚠ 产物为 diff/骨架,须人工 review 后手工应用;CLI 绝不自动改官方源码(官方工作树零改动)。");
     return;
   }
 
@@ -385,13 +640,26 @@ export function buildProgram(): Command {
 
   program
     .command("adapt")
-    .description("为未支持的 harness 生成 Proxy 侧适配骨架(init/recon 已实装;scaffold/checklist/verify 后续票)")
-    .argument("[subcommand]", "adapt 子命令(init|recon)")
+    .description("为未支持的 harness 生成 Proxy 侧适配骨架(init/recon/scaffold 已实装;checklist/verify 后续票)")
+    .argument("[subcommand]", "adapt 子命令(init|recon|scaffold)")
     .argument("[client]", "客户端名")
-    .option("--root <dir>", "产物根目录(默认 cwd;测试/沙箱注入)")
+    .option("--root <dir>", "锚点源码根目录(默认 cwd;测试/沙箱注入)")
     .option("--fixtures <file>", "recon 抓包样本 JSON 路径")
-    .action((subcommand: string | undefined, client: string | undefined, opts: { root?: string; fixtures?: string }) => {
-      runAdapt({ subcommand, client, root: opts.root, fixtures: opts.fixtures });
+    .option("--out <dir>", "scaffold 产物目录(patch/manifest/骨架落此;相对 root 解析)")
+    .option("--anchor-commit <sha>", "scaffold 锁定的锚点 commit(写入 manifest;默认 b26cd24)")
+    .option("--protocol <p>", "scaffold: 协议(openai-chat|openai-responses|anthropic)")
+    .option("--display-name <name>", "scaffold: 客户端显示名")
+    .option("--session-form <f>", "scaffold: 会话形态(header-only|headless|form,判断类须人工确认)")
+    .option("--session-header <name>", "scaffold: 客户端专属 session header 名(空=无)")
+    .action((subcommand: string | undefined, client: string | undefined, opts: {
+      root?: string; fixtures?: string; out?: string; anchorCommit?: string;
+      protocol?: string; displayName?: string; sessionForm?: string; sessionHeader?: string;
+    }) => {
+      runAdapt({
+        subcommand, client, root: opts.root, fixtures: opts.fixtures, out: opts.out,
+        anchorCommit: opts.anchorCommit, protocol: opts.protocol, displayName: opts.displayName,
+        sessionForm: opts.sessionForm, sessionHeader: opts.sessionHeader,
+      });
     });
 
   program
