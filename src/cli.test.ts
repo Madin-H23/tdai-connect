@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, buildProgram, COMMANDS } from "./cli.js";
@@ -97,8 +97,8 @@ describe("T01 CLI 骨架", () => {
     expect(out.join("")).toContain("connect");
   });
 
-  it("GWT(非默认输入): Given 尚未实装的三命令逐个运行 When 占位 Then 全部非零退出且报占位(T05b 后 connect/list、T26 后 rollback 已实装)", async () => {
-    for (const c of ["adapt", "status", "doctor"] as const) {
+  it("GWT(非默认输入): Given 尚未实装的命令逐个运行 When 占位 Then 全部非零退出且报占位(T05b 后 connect/list、T26 后 rollback、T13 后 adapt 已实装)", async () => {
+    for (const c of ["status", "doctor"] as const) {
       const { consoleErr } = captureStderr();
       const code = await run([c]);
       expect(code, `命令 ${c} 应非零退出`).toBe(1);
@@ -560,5 +560,244 @@ describe("T26 rollback CLI 接线(issue #26)", () => {
     const text = out.join("");
     expect(text).toMatch(/\d{4}-\d{2}-\d{2}T/); // ISO 时间戳
     expect(text).toMatch(/keys=model,hooks/);
+  });
+});
+
+/**
+ * T13 adapt init/recon CLI 接线(issue #13):把已审内核 analyzeRecon/initRecon 接到 CLI,
+ * 让用户可感知。沙箱纪律:root/fixtures 全部注入 tmp 目录,严禁触碰真实仓库或生产配置。
+ * 判断类维度(session header/首帧真输入/options)经 CLI 输出仍须标 needsConfirm+候选,不替用户拍板。
+ */
+describe("T13 adapt init/recon CLI 接线(issue #13)", () => {
+  let tmp: string;
+  const setup = (): string => {
+    tmp = mkdtempSync(join(tmpdir(), "tdai-t13-cli-"));
+    return tmp;
+  };
+  afterEach(() => {
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+    tmp = "";
+  });
+
+  // 与 recon.test.ts 对齐的 dsh fixture(4 条 role=user,真输入在 messages[1])
+  const writeDshFixture = (dir: string): string => {
+    const p = join(dir, "dsh.json");
+    writeFileSync(
+      p,
+      JSON.stringify({
+        client: "dsh",
+        requests: [{
+          headers: {
+            "user-agent": "deepseek-harness/0.2.1",
+            "x-deepseek-harness-session-id": "session-abcd-1234",
+            "content-type": "application/json",
+          },
+          body: {
+            model: "deepseek-chat",
+            messages: [
+              { role: "system", content: "You are a coding assistant." },
+              { role: "user", content: "帮我实现一个登录接口" },
+              { role: "assistant", content: "好的" },
+              { role: "user", content: "&lt;system-reminder>current time...&lt;/system-reminder>" },
+              { role: "user", content: "<runtime_context>workspace=/x</runtime_context>" },
+              { role: "user", content: "available_skills: [a,b,c]" },
+            ],
+          },
+        }],
+        toolDefs: [{ name: "ask_user_question", schema: { required: ["question", "options"], case: "snake" } }],
+      }),
+      "utf-8",
+    );
+    return p;
+  };
+
+  it("GWT: Given adapt init dsh --root <沙箱> When 运行 Then 退出 0 + 产物目录对齐 MemoryProxy/docs/dsh-recon + 三文件齐", async () => {
+    const root = setup();
+    const out = captureStdout();
+    const code = await run(["adapt", "init", "dsh", "--root", root]);
+    expect(code).toBe(0);
+    const dir = join(root, "MemoryProxy", "docs", "dsh-recon");
+    expect(existsSync(dir)).toBe(true);
+    for (const f of ["README.md", "fixture-dsh.json", "diff-table.md"]) {
+      expect(existsSync(join(dir, f)), `文件 ${f}`).toBe(true);
+    }
+    const text = out.join("");
+    expect(text).toContain(dir);
+    expect(text).toMatch(/初建|已存在|复用/); // 幂等状态明示
+  });
+
+  it("GWT: Given 二次 adapt init 同 client When 运行 Then 幂等复用不覆盖用户 fixture", async () => {
+    const root = setup();
+    captureStdout();
+    expect(await run(["adapt", "init", "dsh", "--root", root])).toBe(0);
+    const dir = join(root, "MemoryProxy", "docs", "dsh-recon");
+    const fixture = join(dir, "fixture-dsh.json");
+    writeFileSync(fixture, '{"my":"captured"}', "utf-8");
+    const out = captureStdout();
+    const code = await run(["adapt", "init", "dsh", "--root", root]);
+    expect(code).toBe(0);
+    expect(readFileSync(fixture, "utf-8")).toBe('{"my":"captured"}'); // 不覆盖
+    expect(out.join("")).toMatch(/复用|已存在/);
+  });
+
+  it("审查边界: Given 非法 client(路径穿越) When adapt init Then 非零退出 + 中文报错 + 不越界写盘", async () => {
+    const root = setup();
+    const { consoleErr } = captureStderr();
+    // 用足够深的 ../../../evil:若 ID_PATTERN 校验失效,会被拼接落到 root 之外——断言才有意义
+    // (审查 P3:原 ../evil 即使无校验也只落 root/MemoryProxy/evil-recon,断言恒真空转)
+    const code = await run(["adapt", "init", "../../../evil", "--root", root]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/client 非法/);
+    // 内核落点 join(root,MemoryProxy,docs,"../../../evil-recon")=root/../evil-recon——断言该真实越界点
+    expect(existsSync(join(root, "..", "evil-recon"))).toBe(false);
+  });
+
+  it("GWT: Given dsh fixture When adapt recon --fixtures Then 退出 0 + 输出 5 处差异表(确定类实值+判断类需人工确认候选)", async () => {
+    const dir = setup();
+    const fp = writeDshFixture(dir);
+    // 逐调用捕获保留行边界(captureStdout 用 join("") 抹掉换行→跨行假绿,变异②实证);
+    // 每条 console.log 是一次调用=一行,断言才能真正落在「维度行本身」而非尾部说明行。
+    const logLines: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logLines.push(args.map(String).join(" "));
+    });
+    const code = await run(["adapt", "recon", "dsh", "--fixtures", fp, "--root", dir]);
+    logSpy.mockRestore();
+    expect(code).toBe(0);
+    const text = logLines.join("\n");
+    // 5 处差异维度齐全
+    for (const dim of ["body shape", "session", "首帧", "ask-user", "options"]) {
+      expect(text.toLowerCase(), `维度 ${dim}`).toContain(dim.toLowerCase());
+    }
+    // 确定类:body=messages / ask-tool=ask_user_question
+    expect(text).toContain("messages");
+    expect(text).toContain("ask_user_question");
+    // 判断类:须在「具体维度行」标注需人工确认 + 候选(逐行断言,尾部说明行蒙混不过)
+    for (const dim of ["session header", "首帧 role=user", "options 上限"]) {
+      const line = logLines.find((l) => l.includes(dim));
+      expect(line, `判断类维度「${dim}」行应存在`).toBeDefined();
+      expect(line, `判断类维度「${dim}」行须标需人工确认`).toContain("需人工确认");
+    }
+    expect(text).toContain("x-deepseek-harness-session-id");
+  });
+
+  it("非默认输入: Given alt-harness input[] fixture When adapt recon Then 不被 dsh 结论污染", async () => {
+    const dir = setup();
+    const fp = join(dir, "alt.json");
+    writeFileSync(
+      fp,
+      JSON.stringify({
+        client: "alt-harness",
+        requests: [{
+          headers: { "x-session": "abc", "content-type": "application/json" },
+          body: { input: [{ role: "user", content: [{ type: "input_text", text: "问题" }] }] },
+        }],
+        toolDefs: [{ name: "ask_question", schema: { required: ["q"], case: "camel" } }],
+      }),
+      "utf-8",
+    );
+    const out = captureStdout();
+    const code = await run(["adapt", "recon", "alt-harness", "--fixtures", fp, "--root", dir]);
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toContain("input");
+    expect(text).toContain("x-session");
+    expect(text).toContain("ask_question");
+    expect(text).not.toContain("x-deepseek-harness-session-id");
+  });
+
+  it("审查边界: Given --fixtures 缺文件 When adapt recon Then 非零退出 + 中文报错不吐英文栈", async () => {
+    const dir = setup();
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "recon", "dsh", "--fixtures", join(dir, "nope.json"), "--root", dir]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/fixture|文件不存在|找不到/);
+    expect(consoleErr.join("")).not.toMatch(/ENOENT.*at /); // 不裸抛英文栈
+  });
+
+  it("审查边界: Given adapt 无子命令 When 运行 Then 中文用法提示(非占位错)", async () => {
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt"]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/init|recon|子命令/);
+    expect(consoleErr.join("")).not.toMatch(/占位/);
+  });
+
+  it("审查边界: Given adapt init 缺 client When 运行 Then 中文报错缺客户端名", async () => {
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "init"]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/客户端名|client/);
+  });
+
+  it("审查边界: Given adapt recon 缺 --fixtures When 运行 Then 中文报错(非占位)", async () => {
+    const dir = setup();
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "recon", "dsh", "--root", dir]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/--fixtures/);
+    expect(consoleErr.join("")).not.toMatch(/占位/);
+  });
+
+  it("审查边界: Given 未知 adapt 子命令 When 运行 Then 中文报错含可用子命令", async () => {
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "bogus", "dsh"]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/init|recon/);
+  });
+
+  // 审查 P2(p3c/OCR)回归:--fixtures 指向目录 → 单独中文报错,不误诊「不是合法 JSON」
+  it("审查 P2: Given --fixtures 指向目录 When adapt recon Then 中文报错是目录非 JSON", async () => {
+    const dir = setup();
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "recon", "dsh", "--fixtures", dir, "--root", dir]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/目录/);
+    expect(consoleErr.join("")).not.toMatch(/不是合法 JSON/);
+  });
+
+  // 审查 P2(p3c)回归:非法 JSON → 中文报错不吐栈
+  it("审查 P2: Given fixture 非法 JSON When adapt recon Then 中文报错不吐英文栈", async () => {
+    const dir = setup();
+    const fp = join(dir, "bad.json");
+    writeFileSync(fp, "{ not json", "utf-8");
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "recon", "dsh", "--fixtures", fp, "--root", dir]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/不是合法 JSON/);
+    expect(consoleErr.join("")).not.toMatch(/SyntaxError.*at /);
+  });
+
+  // 审查 P2(OCR)回归:--root 是普通文件 → 中文报错不吐 ENOTDIR 英文栈
+  it("审查 P2: Given --root 指向普通文件 When adapt init Then 中文报错不吐 ENOTDIR", async () => {
+    const dir = setup();
+    const rootFile = join(dir, "not-a-dir.txt");
+    writeFileSync(rootFile, "x", "utf-8");
+    const { consoleErr } = captureStderr();
+    const code = await run(["adapt", "init", "dsh", "--root", rootFile]);
+    expect(code).toBe(1);
+    expect(consoleErr.join("")).toMatch(/非目录|须指向目录/);
+    expect(consoleErr.join("")).not.toMatch(/ENOTDIR|not a directory/);
+  });
+
+  // 审查 P2(code-review)回归:--root 生效——fixtures 相对 root 解析,不被 cwd 误导
+  it("审查 P2: Given 相对 --fixtures + --root 沙箱 When adapt recon Then 按 root 解析成功", async () => {
+    const dir = setup();
+    writeDshFixture(dir); // 样本落在 dir/dsh.json
+    const out = captureStdout();
+    const code = await run(["adapt", "recon", "dsh", "--fixtures", "dsh.json", "--root", dir]);
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("ask_user_question");
+  });
+
+  // 审查 P3(安全)加固:session header 值不得回显(只回显 header 名,凭据零回显)
+  it("审查 P3: Given fixture 含 session-id 值 When adapt recon Then 输出只含 header 名不含值", async () => {
+    const dir = setup();
+    const fp = writeDshFixture(dir); // 值 = session-abcd-1234
+    const out = captureStdout();
+    const code = await run(["adapt", "recon", "dsh", "--fixtures", fp, "--root", dir]);
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("x-deepseek-harness-session-id");
+    expect(out.join("")).not.toContain("session-abcd-1234"); // header 值不回显
   });
 });

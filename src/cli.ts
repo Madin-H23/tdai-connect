@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -16,6 +16,7 @@ import { loadDescriptor, validateDescriptor } from "./engine/descriptor.js";
 import { runEngine } from "./engine/engine.js";
 import { getBuiltIn, listBuiltIn } from "./descriptors/index.js";
 import { rollback as ledgerRollback, readLedger, LedgerCorruptedError } from "./ledger/ledger.js";
+import { initRecon, analyzeRecon, type ReconFixture, type ReconMeta } from "./adapt/recon.js";
 
 /**
  * T01 CLI 骨架 + T05b connect 运行时接线(issue #23)。
@@ -269,6 +270,87 @@ function runRollback(args: { txId?: string; ledger?: string }): void {
   console.log(`已回滚 ${shown || "(未知文件)"} (txId ${args.txId})`);
 }
 
+/**
+ * T13 adapt init/recon CLI 接线(issue #13,用户裁决选项①):把已审内核接到用户可感知出口。
+ * 沙箱纪律:root/fixtures 全部由 flag 注入,默认落 cwd 下的上游仓库结构,测试/生产都可隔离。
+ * 判断类维度(session header/首帧真输入/options)按内核 needsConfirm 原样标注候选,不替用户拍板。
+ */
+const ADAPT_USAGE = "adapt 用法: adapt init <client> [--root <dir>] | adapt recon <client> --fixtures <file> [--root <dir>]";
+
+function runAdapt(args: {
+  subcommand?: string;
+  client?: string;
+  root?: string;
+  fixtures?: string;
+}): void {
+  const { subcommand, client } = args;
+  const root = resolve(args.root ?? ".");
+
+  if (!subcommand) throw new Error(`adapt 缺少子命令(init/recon)。${ADAPT_USAGE}`);
+  if (subcommand !== "init" && subcommand !== "recon") {
+    throw new Error(`未知 adapt 子命令「${subcommand}」(当前支持 init/recon)。${ADAPT_USAGE}`);
+  }
+  if (!client) throw new Error(`adapt ${subcommand} 缺少客户端名。${ADAPT_USAGE}`);
+
+  if (subcommand === "init") {
+    // 审查 P2(OCR):root 是普通文件时内核 mkdirSync 撞 ENOTDIR 吐英文栈——前置中文闸守住
+    if (existsSync(root) && !statSync(root).isDirectory()) {
+      throw new Error(`产物根目录被非目录占用:${root}(--root 须指向目录)`);
+    }
+    const result = initRecon({ root, client });
+    console.log(`adapt init(${client}) 产物目录:${result.dir}`);
+    console.log(`  状态:${result.scanReused ? "目录已存在,复用(未覆盖已有抓包数据)" : "初建"}`);
+    console.log(`  文件:${result.files.join(" / ")}`);
+    console.log("  下一步:按 README.md 抓包→样本填入 fixture→跑 adapt recon --fixtures <样本.json>→把输出人工填入 diff-table.md(判断类须人工确认,不自动写盘)");
+    console.log("  ⚠ 抓包前删掉 Authorization/Cookie/token 等凭据值,仅留 header 名与结构(凭据脱敏)。");
+    return;
+  }
+
+  // recon:--fixtures 指向抓包样本 JSON(单文件;多文件由调用方合并或分别跑)
+  // 审查 P2(code-review/OCR):--root 须生效——fixtures 相对 root 解析(绝对路径自动忽略 root),
+  // 否则 usage 承诺的 [--root] 是死参数,相对路径静默按 cwd 解析误导用户。
+  if (!args.fixtures) throw new Error(`adapt recon 缺少 --fixtures <样本.json>。${ADAPT_USAGE}`);
+  const abs = resolve(root, args.fixtures);
+  if (!existsSync(abs)) throw new Error(`fixture 文件不存在:${abs}(请检查 --fixtures 路径与 --root)`);
+  // 审查 P2(p3c/OCR):目录/权限错误与 JSON 解析错误分开报,避免误诊「不是合法 JSON」
+  if (statSync(abs).isDirectory()) throw new Error(`fixture 路径是目录不是文件:${abs}(请指向具体 .json)`);
+  let raw: string;
+  try {
+    raw = readFileSync(abs, "utf-8");
+  } catch (err) {
+    throw new Error(`fixture 文件读取失败:${abs}——${err instanceof Error ? err.message : String(err)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`fixture 文件不是合法 JSON:${abs}`);
+  }
+  const table = analyzeRecon(parsed as ReconFixture);
+
+  // 判断类维度用 needsConfirm + candidates 标注,确定类给实值——与内核 ReconTable 语义一致
+  const flag = (m: ReconMeta): string =>
+    m.needsConfirm ? ` [需人工确认${m.candidates.length ? `;候选:${m.candidates.join(" | ")}` : ""}]` : "";
+
+  console.log(`adapt recon(${client}) 5 处差异表(来源 ${abs}):`);
+  console.log(
+    `  1. body shape:字段=${table.bodyShape.field},text 路径=${table.bodyShape.userTextPath},content=${table.bodyShape.contentType}${flag(table.bodyShape)}`,
+  );
+  console.log(
+    `  2. session header:name=${table.sessionHeader.name},body 备份=${table.sessionHeader.bodyFallback ? "有" : "无"}${flag(table.sessionHeader)}`,
+  );
+  console.log(
+    `  3. 首帧 role=user:条数=${table.firstFrameUser.count},真输入索引=${table.firstFrameUser.realInputIndex}${flag(table.firstFrameUser)}`,
+  );
+  console.log(
+    `  4. ask-user tool:name=${table.askUserTool.name},case=${table.askUserTool.case},required=[${table.askUserTool.required.join(",")}]${flag(table.askUserTool)}`,
+  );
+  console.log(
+    `  5. options 上限:truncated=${table.optionsLimit.truncated}${flag(table.optionsLimit)}`,
+  );
+  console.log("  说明:标注[需人工确认]的判断类结论只给候选,请人工核对抓包后确认;未确认前不接入。");
+}
+
 export function buildProgram(): Command {
   const program = new Command();
   program
@@ -303,11 +385,13 @@ export function buildProgram(): Command {
 
   program
     .command("adapt")
-    .description("为未支持的 harness 生成 Proxy 侧适配骨架(init/recon/scaffold/checklist/verify)")
-    .argument("[subcommand]", "adapt 子命令")
+    .description("为未支持的 harness 生成 Proxy 侧适配骨架(init/recon 已实装;scaffold/checklist/verify 后续票)")
+    .argument("[subcommand]", "adapt 子命令(init|recon)")
     .argument("[client]", "客户端名")
-    .action(() => {
-      throw placeholderError("adapt");
+    .option("--root <dir>", "产物根目录(默认 cwd;测试/沙箱注入)")
+    .option("--fixtures <file>", "recon 抓包样本 JSON 路径")
+    .action((subcommand: string | undefined, client: string | undefined, opts: { root?: string; fixtures?: string }) => {
+      runAdapt({ subcommand, client, root: opts.root, fixtures: opts.fixtures });
     });
 
   program
