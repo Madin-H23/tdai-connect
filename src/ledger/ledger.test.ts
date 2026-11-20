@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -231,5 +231,52 @@ describe("T03 审查修复(四件套闭环)", () => {
     expect(() => rollback(tx.txId, { ledgerPath })).toThrow(LedgerCorruptedError);
     expect(readFileSync(f1, "utf-8")).toBe("b1"); // f1 未被还原(半还原态消除)
     expect(readFileSync(f2, "utf-8")).toBe("b2");
+  });
+});
+
+/** T16 GWT③ 覆盖率≥90%:补账本异常分支(账本不可读/schema 不符/原子写失败/文件外部删除/备份缺失)。 */
+describe("T16 账本异常分支(覆盖率补齐)", () => {
+  it("账本路径指向目录(不可读)→ LedgerCorruptedError 中文错", () => {
+    mkdirSync(ledgerPath); // 目录当账本
+    expect(() => readLedger({ ledgerPath })).toThrow(LedgerCorruptedError);
+    expect(() => readLedger({ ledgerPath })).toThrow(/不可读|权限/);
+  });
+
+  it("账本 schema 不符(version≠1)→ corrupted=true", () => {
+    writeFileSync(ledgerPath, JSON.stringify({ version: 2, entries: [] }), "utf-8");
+    expect(readLedger({ ledgerPath }).corrupted).toBe(true);
+  });
+
+  it("账本 entries 非数组 → corrupted=true", () => {
+    writeFileSync(ledgerPath, JSON.stringify({ version: 1, entries: "nope" }), "utf-8");
+    expect(readLedger({ ledgerPath }).corrupted).toBe(true);
+  });
+
+  it("原子写 recordChange 成功路径 → 无 .tmp 残留(原子 rename 后清理)", () => {
+    const f = join(dir, "target.txt");
+    writeFileSync(f, "v1", "utf-8");
+    const tx = recordChange(f, "v2", { ledgerPath, tool: "t16" });
+    expect(tx.txId).toBeTruthy();
+    // rename 成功 → 不应残留 .tmp-* 文件
+    const leftovers = readdirSync(dir).filter((n) => /\.tmp-/.test(n));
+    expect(leftovers.length).toBe(0);
+  });
+
+  it("rollback:beforeExisted=true 的文件被外部删除 → LedgerFileDriftedError", () => {
+    const f = join(dir, "external-del.txt");
+    writeFileSync(f, "orig", "utf-8");
+    const tx = recordChange(f, "new", { ledgerPath, tool: "t16" });
+    unlinkSync(f); // 外部删除本事务写入的文件
+    expect(() => rollback(tx.txId, { ledgerPath })).toThrow(LedgerFileDriftedError);
+  });
+
+  it("rollback:beforeExisted=true 且备份文件缺失 → LedgerCorruptedError", () => {
+    const f = join(dir, "bak-missing.txt");
+    writeFileSync(f, "orig", "utf-8");
+    const tx = recordChange(f, "new", { ledgerPath, tool: "t16" });
+    const entries = JSON.parse(readFileSync(ledgerPath, "utf-8")).entries;
+    const bak = entries.find((e: { txId: string }) => e.txId === tx.txId).backupPath;
+    unlinkSync(bak); // 删备份
+    expect(() => rollback(tx.txId, { ledgerPath })).toThrow(LedgerCorruptedError);
   });
 });

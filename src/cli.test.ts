@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync, symlinkSync, lstatSync, linkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -98,15 +98,7 @@ describe("T01 CLI 骨架", () => {
     expect(out.join("")).toContain("connect");
   });
 
-  it("GWT(非默认输入): Given 尚未实装的命令逐个运行 When 占位 Then 全部非零退出且报占位(T05b 后 connect/list、T26 后 rollback、T13 后 adapt 已实装)", async () => {
-    for (const c of ["status", "doctor"] as const) {
-      const { consoleErr } = captureStderr();
-      const code = await run([c]);
-      expect(code, `命令 ${c} 应非零退出`).toBe(1);
-      expect(consoleErr.join(""), `命令 ${c} 应报占位`).toContain("占位");
-      vi.restoreAllMocks();
-    }
-  });
+  // T16 后 status/doctor 已实装(占位命令全部清零),原「占位命令」用例删除;实装验证见 T16 describe。
 });
 
 /**
@@ -1273,5 +1265,69 @@ describe("T15 adapt checklist+verify CLI 接线(issue #15)", () => {
     };
     walk2(root);
     expect(JSON.stringify(after)).toBe(before);
+  });
+});
+
+/**
+ * T16 status/doctor CLI 接线(issue #16, M4 收口):用户可达出口。
+ * 沙箱纪律:status --home 注入临时目录,只读存在性,严禁触碰真实配置。
+ */
+describe("T16 status/doctor CLI 接线(issue #16)", () => {
+  let tmpHome: string;
+  beforeEach(() => { tmpHome = mkdtempSync(join(tmpdir(), "tdai-t16-home-")); });
+  afterEach(() => { if (tmpHome) rmSync(tmpHome, { recursive: true, force: true }); tmpHome = ""; });
+
+  it("GWT: status --home <空沙箱> → 11 harness 全未接入(真实 home 配置不得串入)", async () => {
+    const out = captureStdout();
+    const code = await run(["status", "--home", tmpHome]);
+    expect(code, out.join("")).toBe(0);
+    const text = out.join("");
+    expect(text).toMatch(/harness/i);
+    for (const id of ["claude-code", "codex", "dsh", "opencode", "zcode"]) {
+      expect(text, `矩阵含 ${id}`).toContain(id);
+    }
+    // 表头含「已接入/未接入」字样,只取数据行(两空格缩进)逐行断言——空沙箱下不得有任何行因真实 home 恰好有配置而假绿
+    const rows = text.split("\n").filter((l) => /^  \S/.test(l));
+    expect(rows.length, "11 行 harness 状态").toBe(11);
+    for (const row of rows) expect(row, `空沙箱行应全未接入:${row}`).toMatch(/未接入/);
+  });
+
+  it("status:沙箱 home 预置配置 → 仅该 harness 已接入(真实 home 配置不得串入)", async () => {
+    // claude-code 配置 = <home>/.claude/settings.json
+    const cfg = join(tmpHome, ".claude", "settings.json");
+    mkdirSync(dirname(cfg), { recursive: true });
+    writeFileSync(cfg, "{}", "utf-8");
+    const out = captureStdout();
+    const code = await run(["status", "--home", tmpHome]);
+    expect(code, out.join("")).toBe(0);
+    const rows = out.join("").split("\n").filter((l) => /^  \S/.test(l));
+    const cc = rows.find((l) => l.includes("claude-code"))!;
+    expect(cc, "预置配置的 claude-code 应已接入").toMatch(/已接入/);
+    const cx = rows.find((l) => l.includes("codex"))!;
+    expect(cx, "沙箱未预置 codex 配置,不得被真实 home 配置污染").toMatch(/未接入/);
+  });
+
+  it("GWT: adapt doctor <harness> → PASS(本机 Node>=22.16),逐项输出", async () => {
+    const out = captureStdout();
+    const code = await run(["doctor", "claude-code"]);
+    expect(code, out.join("")).toBe(0);
+    const text = out.join("");
+    expect(text).toMatch(/doctor\(claude-code\)/);
+    expect(text).toMatch(/PASS|pass/i);
+    expect(text).toMatch(/Node 版本前置/);
+  });
+
+  it("doctor:opencode 1.x → EOL warn 提示(判断类不阻断,exit 0)", async () => {
+    const out = captureStdout();
+    const code = await run(["doctor", "opencode", "--harness-version", "1.2.0"]);
+    expect(code, out.join("")).toBe(0);
+    expect(out.join("")).toMatch(/EOL|warn|2\.0/i);
+  });
+
+  it("doctor:缺 harness 参数 → 缺省 claude-code(不报错)", async () => {
+    const out = captureStdout();
+    const code = await run(["doctor"]);
+    expect(code, out.join("")).toBe(0);
+    expect(out.join("")).toContain("doctor(claude-code)");
   });
 });
