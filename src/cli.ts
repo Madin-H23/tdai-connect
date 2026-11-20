@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { Command } from "commander";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync, rmSync, renameSync } from "node:fs";
 import { dirname, isAbsolute, resolve, join, sep, basename } from "node:path";
@@ -14,12 +15,14 @@ import {
 } from "./runtime/runtime.js";
 import { loadDescriptor, validateDescriptor } from "./engine/descriptor.js";
 import { runEngine } from "./engine/engine.js";
-import { getBuiltIn, listBuiltIn } from "./descriptors/index.js";
+import { getBuiltIn, listBuiltIn, userHome, BUILT_IN_IDS } from "./descriptors/index.js";
 import { rollback as ledgerRollback, readLedger, LedgerCorruptedError } from "./ledger/ledger.js";
 import { initRecon, analyzeRecon, type ReconFixture, type ReconMeta } from "./adapt/recon.js";
 import { generateScaffold, DEFAULT_ANCHOR, type ScaffoldSnapshot, type ScaffoldOptions } from "./adapt/scaffold.js";
 import { generateChecklist, renderChecklist, type ChecklistCapabilities } from "./adapt/checklist.js";
 import { verifyGolden } from "./adapt/verify.js";
+import { buildStatusMatrix, renderStatusMatrix, type ScanRow } from "./release/status.js";
+import { runDoctor, type DoctorInput } from "./release/doctor.js";
 
 /**
  * T01 CLI 骨架 + T05b connect 运行时接线(issue #23)。
@@ -722,15 +725,48 @@ export function buildProgram(): Command {
   program
     .command("status")
     .description("查看本机所有 harness × 通道的接入状态矩阵")
-    .action(() => {
-      throw placeholderError("status");
+    .option("--home <dir>", "配置根 home 目录(缺省 homedir();测试/沙箱注入,只读存在性不读内容)")
+    .action((opts: { home?: string }) => {
+      // 只读 existsSync 配置路径存在性(不读内容、不修改真实配置——生产不可触碰)
+      const home = opts.home ? resolve(opts.home) : userHome();
+      const realHome = userHome();
+      // descriptor 的 configFile 由 joinHome()=join(homedir(),...) 生成绝对路径(不以 ~ 开头),
+      // 旧版 replace(/^~.../,home) 恒 no-op → 探测真实 home(死参数+假绿)。把真实 home 前缀替换为注入 home。
+      const inHome = (p: string): string => {
+        if (p.startsWith(realHome)) return join(home, p.slice(realHome.length));
+        if (p.startsWith("~")) return join(home, p.slice(1).replace(/^[/\\]/, ""));
+        return p;
+      };
+      const rows: ScanRow[] = listBuiltIn().map((d) => ({
+        name: d.id,
+        connected: existsSync(inHome(d.detect.configFile)),
+      }));
+      console.log(renderStatusMatrix(buildStatusMatrix(rows, [...BUILT_IN_IDS])).trimEnd());
     });
 
   program
     .command("doctor")
     .description("对已接入 harness 做端到端体检(配置/连通/注入/版本/EOL)")
-    .action(() => {
-      throw placeholderError("doctor");
+    .argument("[harness]", "体检的 harness id(缺省 claude-code)")
+    .option("--harness-version <v>", "harness 版本(用于 EOL 判定,判断类只提示)")
+    .action((harness: string | undefined, opts: { harnessVersion?: string }) => {
+      const input: DoctorInput = {
+        nodeVersion: process.version,
+        harness: harness ?? "claude-code",
+        harnessVersion: opts.harnessVersion,
+        env: {
+          TDAI_PROXY_MAIN_MODEL_FILE: process.env.TDAI_PROXY_MAIN_MODEL_FILE,
+          USERPROFILE: process.env.USERPROFILE,
+          HOME: process.env.HOME,
+        },
+      };
+      const report = runDoctor(input);
+      console.log(`doctor(${input.harness}) 体检:${report.verdict.toUpperCase()}`);
+      for (const c of report.checks) {
+        const mark = c.ok ? "✓" : c.level === "warn" ? "⚠" : "✗";
+        console.log(`  ${mark} [${c.level}] ${c.name}: ${c.detail ?? ""}`);
+      }
+      if (report.verdict === "fail") throw new Error(`doctor 体检未通过(${report.checks.filter((c) => !c.ok).length} 项失败)`);
     });
 
   program
